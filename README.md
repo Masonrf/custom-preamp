@@ -7,9 +7,439 @@ Clean PlatformIO workspace for the preamp ESP32-S3 main controller and ESP32 Blu
 - `esp32-host`: ESP32-S3 host firmware using custom board [`boards/preamp_board_host.json`](boards/preamp_board_host.json) (`src/host/main.cpp`).
 - `esp32-bt`: ESP32 Bluetooth coprocessor firmware using custom board [`boards/preamp_board_bt.json`](boards/preamp_board_bt.json) (`src/bt/main.cpp`).
 
-## Build
+
+## Agents
+
+This `README.md` is the primary architecture and hardware reference for AI coding agents working in this repository.
+
+### Guardrails
+* **Do NOT edit files in `.pio/`** (build artifacts and downloaded library dependencies).
+* **Do NOT edit files in `boards/`** unless explicit permission is given.
+* **Do NOT edit `platformio.ini`** unless explicit permission is given.
+* **Do NOT edit pinouts or hardware configurations** (pin tables, codec straps, pull resistor specs).
+* **Always keep `README.md` in sync** whenever architecture, module structure, features, or software contracts change.
+* **Core / IDF version:** This workspace builds on `framework-arduinoespressif32 4.x` (ESP-IDF `6.x`). Always use Arduino-ESP32 3.x/4.x APIs (e.g., `ledcAttach()`, not removed 2.x `ledcSetup()` / `ledcAttachPin()`).
+* **No full-screen 16-bit LCD sprites:** With PSRAM disabled, a 320x240 RGB565 `TFT_eSprite` (153.6 KB) will exhaust internal SRAM. Use direct partial/dirty-region redraws or small widget sprites (e.g., an 8-bit palette sprite for the FFT/EQ plot area, ~15–25 KB).
+* Never perform dynamic heap allocations (`malloc`/`new`/`String`), blocking I/O (I2C/SPI/NVS/Wi-Fi), or heavy locks inside the real-time audio loop on Core 1.
+
+### Recommended Folder Structure
+
+```text
+├── boards/                  # Custom PlatformIO board definitions (do not edit without permission)
+├── include/                 # Shared headers (e.g., pins_host.h, pins_bt.h, config.h, telemetry.h)
+├── src/
+│   ├── bt/                  # ESP32-BT firmware (A2DP -> ASRC -> I2S follower, heartbeat)
+│   │   └── main.cpp
+│   └── host/                # ESP32-Host firmware
+│       ├── main.cpp         # Setup, FreeRTOS task creation & core pinning
+│       ├── audio/           # I2S, USB, SPDIF, ASRC, InputMixer, TPT SVF EQ, Volume, Meters, FFT
+│       ├── hw/              # Amp control/sequencing, jack detect, codec error, encoder, NVS
+│       ├── ui/              # TFT_eSPI screens, menu system, bb_captouch input handling
+│       └── web/             # esp_http_server (HTTP + WS), Wi-Fi/AP manager, PROGMEM HTML/CSS/JS assets
+├── test/                    # PlatformIO unit tests (e.g., native DSP/EQ math & peak-gain tests)
+└── platformio.ini           # PlatformIO environments & dependencies (do not edit without permission)
+```
+
+### Useful PlatformIO Commands
 
 ```sh
+# Build individual environments
 pio run -e esp32-host
 pio run -e esp32-bt
+
+# Build both environments
+pio run
+
+# Upload firmware over dedicated UART0 (TXD0/RXD0)
+pio run -e esp32-host -t upload
+pio run -e esp32-bt -t upload
+
+# Open serial monitor (UART0 @ 115200 baud with exception decoder)
+pio device monitor -e esp32-host
+pio device monitor -e esp32-bt
+
+# Run unit tests / clean build
+pio test
+pio run -t clean
 ```
+
+# Detailed Information
+
+These next sections describe what each processor and subsystem does.
+
+## Libraries
+* Audio sources/sinks/processing/etc. - [Arduino Audio Tools](https://github.com/pschatzmann/arduino-audio-tools) (`v1.3.0`; `spdif` branch required for `SPDIFInputESP32`)
+* Bluetooth audio - [ESP32-A2DP library](https://github.com/pschatzmann/ESP32-A2DP) (`v1.8.11`)
+* LCD Display - [TFT_eSPI](https://github.com/Bodmer/TFT_eSPI) (`v2.5.43`)
+* Capacitive Touch Panel - [bb_captouch](https://github.com/bitbank2/bb_captouch) (`v1.3.2`)
+* Rotary Encoder - [ESP32Encoder](https://github.com/madhephaestus/ESP32Encoder) (`v6.0.0`) + [Bounce2](https://github.com/thomasfredericks/Bounce2) (`v2.72`)
+* Webserver & WebSockets - `esp_http_server.h` (ESP-IDF HTTP server with native WebSocket support, built into Arduino-ESP32 core; `CONFIG_HTTPD_WS_SUPPORT=1`)
+* JSON - `cJSON.h` (ESP-IDF built-in JSON parser/serializer, bundled with Arduino-ESP32 core)
+
+## ESP32-BT
+Part number: ESP32-WROOM-32UE-N16
+
+This is the ESP32 responsible for the bluetooth classic audio connection.
+
+### List of Functionality
+
+* Receive stereo audio over bluetooth and transmit it over I2S to the host ESP32
+  * Default Bluetooth A2DP sink device name: `mason-preamp`
+  * Uses the `A2DPStream` class from audio tools
+  * Convert the bluetooth audio to 96kHz/32 bit and handle clock drift relative to the host I2S leader clock using audio tools `AdaptiveResamplingStream`
+    * Includes format conversion to 32-bit
+  * Send the converted audio over I2S to the host ESP32 using audio tools `I2SStream`
+    * The host ESP32 is the I2S leader
+* Blink the heartbeat LED every 500ms
+
+### Core Assignment
+* **Core 0:** Bluetooth Classic controller / Bluedroid stack (`A2DPStream`) and heartbeat LED task (500 ms blink).
+* **Core 1:** Audio resampling/conversion (`AdaptiveResamplingStream` to 96 kHz / 32-bit) and `I2SStream` (follower) TX pipeline to ESP32-Host.
+
+### Pinout
+
+| Pin | Function | Direction | Pull Resistors |
+| --- | --- | --- | --- |
+| 23 | LED | Output | None (no internal pull) |
+| 25 | I2S BCLK | Input | None (driven by Host I2S leader; no internal pull) |
+| 26 | I2S WCLK | Input | None (driven by Host I2S leader; no internal pull) |
+| 27 | I2S DOUT | Output | None (no internal pull) |
+| 14 | I2S DIN | Input | Internal pull-down (Host GPIO 8 is unused; prevent floating) |
+| 12 | BOOTMODE_MTDI | Hardware Strap | External pull-down (do not override; no internal pull) |
+| 15 | BOOTMODE_MTDO | Hardware Strap | External pull-up (do not override; no internal pull) |
+| 2 | BOOTMODE2 | Hardware Strap | External pull-down (do not override; no internal pull) |
+| 0 | BOOTMODE | Hardware Strap | External pull-up (do not override; no internal pull) |
+| 16 | PSRAM_RSVD_PU | Hardware Strap | External pull-up (do not override; no internal pull) |
+| 5 | SDIO_TIMING | Hardware Strap | External pull-up (do not override; no internal pull) |
+
+
+## ESP32-Host
+Part number: ESP32-S3-WROOM-1U-N16R8
+
+This is the main ESP32 responsible for the system.
+
+### List of Functionality
+* Audio
+  * Inputs
+    * Bluetooth
+      * From ESP32-BT via I2S
+      * `I2SStream` in leader configuration
+      * 96kHz/32 bit stereo input
+      * Synchronous on host
+        * ASRC handled on ESP32-BT via `AdaptiveResamplingStream`
+    * Analog
+      * From Codec via I2S
+      * `I2SStream` in leader configuration
+      * 96kHz/32 bit stereo input
+      * Synchronous with host I2S leader clock
+        * No ASRC needed
+    * USB
+      * 96kHz/32 bit stereo input
+      * Using `USBStream` from audio tools
+      * Use `AdaptiveResamplingStream` to handle clock drift between the USB host and the ESP32-Host I2S clock
+    * SPDIF
+      * Input using audio tools `SPDIFInputESP32`
+        * Development class that may need additional testing
+      * Convert to 96kHz/32 bit and track external source clock drift using `AdaptiveResamplingStream`
+  * Output
+    * Analog
+      * To Codec via I2S
+      * `I2SStream` in leader configuration
+      * 96kHz/32 bit stereo output
+  * Processing
+    * Volume Control
+      * Output volume control using audio tools `VolumeStream` class
+      * Stereo panning using constant-power pan law
+      * Volume range: `-80 dB` to `0 dB` with logarithmic taper
+        * Values `<= -80 dB` mute to `0.0` linear gain
+      * Input volume control done in the `InputMixer`
+        * Same `-80 dB` to `0 dB` logarithmic scale with per-input mute
+    * Parametric EQ
+      * 10 band parametric EQ
+        * Defaults to flat on initialization: `0 dB` gain / bypassed
+      * Selectable filter types: Peak, Notch, low/high shelf, low/high pass, all pass
+      * Parameter limits
+        * Frequency: `20 Hz – 20 kHz`
+        * Gain: `-18 dB` to `+18 dB`
+        * Q: `0.1 <= Q <= 10.0`
+      * Applies to both output channels
+      * Pre-gain via an audio tools `VolumeStream` before the EQ
+        * Automatically attenuates by the peak positive gain, `max(0 dB, max |H(f)|)`, of the combined 10-band curve to prevent clipping
+      * Implemented as a custom block-processed `ModifyingStream` running 10 stereo Cytomic TPT State Variable Filter stages in `float`
+        * Computes filter coefficients in `double` on parameter updates and casts to `float` for the audio loop
+          * Same coefficients are used to plot the combined frequency-response curve on the LCD and webserver
+        * Double-buffers coefficient sets for lock-free updates between audio blocks across cores
+        * Converts each block once between `int32_t` and `float`
+        * Skips bypassed or `0 dB` bands
+        * Saturates on conversion back to `int32_t`
+  * Routing
+    * A stream can be sent to multiple destinations using the `MultiOutput` class from audio tools
+    * Multiple stream sources can be combined using the `InputMixer` class from audio tools
+      * Asynchronous inputs (`USB` and `SPDIF`) must never block `InputMixer`; disconnected, underrun, or unlocked inputs must supply zero-filled silence or be dynamically bypassed so active inputs never stall
+    * Audio tools `Pipeline` objects can be used to simplify routing between audio processing blocks in a chain by combining multiple blocks into a pipeline
+  * Monitoring
+    * All of these available on the LCD display and on the webserver
+    * Audio meters
+      * Using the audio tools `VolumeMeter` class
+      * Peak hold display with a `1 s` hold time
+      * One meter for each input and output channel
+    * FFT
+      * Select between the 5 taps — Bluetooth, Analog, USB, SPDIF, and Output — using a lightweight FFT source mux gate controlled by an atomic `FftSource` enum
+      * Combine stereo channels to mono using audio tools `InputMerge`
+      * Decimate the mono FFT tap from `96 kHz` to `48 kHz` using audio tools `ResampleStream`
+        * Set `step_size = 0.5`
+        * Placed after `InputMerge` so it only processes 1 channel
+      * One instance of `AudioRealFFT` from audio tools with FFT size `2048` at `48 kHz`
+        * `23.44 Hz` raw bin spacing
+        * ~23.4 frames/s natural update rate
+        * ~1.2 ms compute time and ~32–48 KB internal SRAM
+        * `4096`-pt is avoided by default due to its ~64–96 KB SRAM footprint with PSRAM disabled
+      * Monitoring only: compute magnitude in dB per bin and discard phase information
+      * Average into 64 logarithmically spaced frequency bins once inside the shared FFT/monitoring processor
+        * Publish the 64-bin array to a double-buffered, lock-free telemetry snapshot
+        * Both the LCD and webserver must read directly from this precomputed 64-bin snapshot
+        * Neither the webserver nor the LCD should independently compute dB magnitudes or logarithmic bin averaging
+* Control/Status
+  * Amplifier
+    * `RESETn` - holding LOW resets the amplifier IC
+    * `FAULTn` - active LOW; indicates the amplifier is in its fault state and cleared only on amplifier reset
+      * Does not need to mute audio output since the amplifier enters hardware shutdown on its own
+      * Auto-reset policy
+        * Attempt automatic reset by pulsing `RESETn` LOW for `250 ms` then HIGH once per second for up to 3 retries
+        * If the amplifier faults again within a 30 second window, wait 60 seconds before retrying
+        * Manual reset from the LCD or webserver can be triggered immediately
+    * `CLIP/OTWn` - active LOW; indicates the signal is clipping or the amplifier is over temperature
+  * Analog jack detect
+    * Active HIGH; indicates an input is connected to the analog input jack
+    * Mute the codec input if there is nothing connected
+  * Codec error latch
+    * Active HIGH; indicates clocks are stopped or there was a clock error on the codec IC
+    * Can only be cleared with a board power cycle
+    * Status only
+* Display
+  * LCD
+    * 320x240 pixel RGB LCD
+    * ILI9341V driver IC
+    * Use `TFT_eSPI` library
+      * Configure via `-DUSER_SETUP_LOADED=1` build flags in `platformio.ini`
+      * Driver: `ILI9341_DRIVER`
+      * Rotation: `1` for 320x240 landscape
+      * Color order: `TFT_RGB`
+      * Display inversion: `OFF` via `TFT_INVERSION_OFF`
+      * Hardware SPI bus: 4-line SPI on `FSPI` / `SPI2` using the `RS` pin for D/C
+      * SPI write clock: start at `10 MHz` per ILI9341V datasheet `100 ns` max write cycle
+      * SPI read clock: `6.67 MHz` per datasheet `150 ns` read cycle
+    * Backlight PWM
+      * Active HIGH polarity
+      * LEDC PWM frequency `> 25 kHz` via `ledcAttach()` to stay above the audible audio band; target `32 kHz` at 10-bit resolution
+      * Default brightness: `50%`
+    * Menu system that is navigated using the encoder or capacitive touch option
+  * Capacitive Touch
+    * FT6336G driver IC
+    * I2C bus at `400 kHz` Fast Mode max spec, I2C address `0x38`
+    * Use `bb_captouch` library
+      * Match TFT rotation `1` via `setOrientation(90, 240, 320)` using 90 degrees and native portrait panel dimensions
+      * Active-LOW reset and active-LOW interrupt pins
+  * Encoder
+    * Use `ESP32Encoder` for rotation
+      * Hardware PCNT full-quadrature decoding via `attachFullQuad()` with hardware glitch filter
+      * Clockwise rotation increments values, increases volume, and scrolls down menus
+    * Use `Bounce2` for software debouncing on the encoder push switch
+      * `10 ms` debounce interval
+      * Supplements existing hardware debounce
+    * Scroll through menu system
+    * Button press to select
+* Webserver
+  * Uses `esp_http_server.h` on port `80` with `cJSON.h` for JSON serialization and parsing
+    * Enable `lru_purge_enable = true` and `keep_alive_enable = true`
+    * Cap `max_open_sockets` conservatively at 4–6 sockets to conserve internal SRAM
+    * Endpoints
+      * `GET /` — serves the single webpage, or Wi-Fi setup page in AP mode, from embedded raw string literals in `PROGMEM`
+        * HTML/CSS/JS stored in flash headers with no separate filesystem image required
+      * `GET /ws` — bidirectional WebSocket endpoint with `.is_websocket = true`
+        * Handles live telemetry, real-time control commands, and hardware-to-browser state sync
+      * `POST /api/wifi` — AP mode endpoint that saves Wi-Fi credentials to NVS and reconnects
+    * WebSocket telemetry and control protocol
+      * Live telemetry from server to browser at ~10 Hz
+        * Acceptable update range: 5–15 Hz
+        * Uses packed binary frames with `HTTPD_WS_TYPE_BINARY` matching `TelemetryPacket` in [`include/telemetry.h`](include/telemetry.h)
+        * Broadcast from a static buffer via `httpd_queue_work()` and `httpd_ws_send_frame_async()` to avoid per-frame heap fragmentation
+        * Enumerate active WebSocket clients via `httpd_get_client_list()` and `httpd_ws_get_fd_info()`
+      * Bidirectional state and controls
+        * Push full configuration JSON serialized with `cJSON` on client connect and whenever parameters change via the physical encoder or capacitive touch LCD
+        * Browser sends slider, EQ, and control updates directly over `/ws`
+      * Client JS includes automatic reconnect with backoff on socket close or error
+  * Single webpage features
+    * Output volume control slider and panning
+    * Volume control sliders for each individual input
+    * FFT display with selection controls
+    * Meters for each input channel
+    * Meters for the two output channels
+    * Parametric EQ controls and curve display with an option to overlay the FFT onto the curve display
+    * Indicators and buttons for all signals in the Control/Status section
+    * CPU and memory usage monitor
+  * WiFi Behavior
+    * Default device name: `mason-preamp`
+      * Used for fallback AP SSID and mDNS/network hostname `mason-preamp.local`
+    * On boot, attempt to connect to the saved Wi-Fi SSID with a **10 second timeout**
+    * When no Wi-Fi SSID is saved, or the saved SSID cannot be connected to within 10 seconds, create an **open** `mason-preamp` Wi-Fi AP with **captive portal redirect**
+      * Run a lightweight DNS server resolving all queries to the AP IP and redirect unmatched HTTP requests to the Wi-Fi configuration page on `GET /`
+    * When connected to the SSID, do not broadcast an AP. Serve the home webpage instead
+
+### NVS Persistence
+
+User settings are stored in ESP32 NVS (`Preferences`) from **Core 0** with write debouncing (save 1–2 seconds after the last knob/slider change to limit flash wear):
+
+* **Network & Identity:** Saved Wi-Fi SSID and password, device name/hostname (default `mason-preamp`).
+* **Output Controls:** Master volume (always boot at the saved level), master mute state, stereo pan/balance.
+* **Input Mixer:** Per-input volume and mute state for Bluetooth, Analog, USB, and SPDIF.
+* **Parametric EQ:** Global EQ bypass flag, plus per-band enabled/bypass, filter type, frequency, gain, and Q for all 10 bands.
+* **Monitoring Preferences:** Selected FFT source and EQ curve FFT overlay toggle.
+* **Display:** LCD backlight brightness level.
+
+### UI Tree
+
+Each screen has a back button. Turning the encoder is used to navigate within a page. The button is used to select menu objects
+
+* Home (default dashboard; turning encoder adjusts master volume directly when no menu item is focused)
+  * Master volume readout/bar and mute state
+  * Output L/R peak-hold level meters
+  * Status strip: Wi-Fi status (SSID/IP or AP mode), Amp `FAULT` / `CLIP-OTW` badges, Codec error badge
+  * Subpages:
+    * Inputs / Mixer
+      * Per-input volume sliders, mute toggles, and level meters (Bluetooth, Analog with jack-detect badge, USB, SPDIF)
+    * Equalizer
+      * 10-band curve graph with optional FFT overlay
+      * Band selector (1–10), filter type, frequency, gain, Q, and EQ bypass toggle
+    * Spectrum (FFT)
+      * Live `AudioRealFFT` view with input/output source selector
+    * Meters
+      * Peak-hold level meters for all input channels and L/R outputs
+    * System / Status
+      * Amp `FAULTn` / `CLIP/OTWn` indicators and `RESETn` trigger button
+      * Codec error latch status and analog jack-detect status
+      * Wi-Fi info and AP configuration reset
+      * CPU and memory usage monitor
+      * LCD backlight brightness control
+
+### Audio Processing Block Diagram
+
+```mermaid
+flowchart LR
+    subgraph BT_MCU["ESP32-BT"]
+        A2DP["A2DPStream"] --> BT_ASRC["AdaptiveResamplingStream<br/>(to 96kHz/32b)"]
+        BT_ASRC --> BT_I2S_OUT["I2SStream (Follower)"]
+    end
+
+    subgraph HOST_MCU["ESP32-Host (96kHz / 32-bit Sync Domain)"]
+        BT_I2S_OUT -- I2S --> IN_BT["I2SStream (BT Leader)"]
+        CODEC_ADC["TAC5242 ADC"] -- I2S --> IN_ANA["I2SStream (Codec Leader)<br/>+ Jack-Detect Mute"]
+        USB_SRC["USB Host"] --> IN_USB["USBStream"] --> USB_ASRC["AdaptiveResamplingStream"]
+        SPDIF_SRC["SPDIF In"] --> IN_SPDIF["SPDIFInputESP32"] --> SPDIF_ASRC["AdaptiveResamplingStream"]
+
+        IN_BT --> TAP_BT["MultiOutput"]
+        IN_ANA --> TAP_ANA["MultiOutput"]
+        USB_ASRC --> TAP_USB["MultiOutput"]
+        SPDIF_ASRC --> TAP_SPDIF["MultiOutput"]
+
+        TAP_BT --> MIX["InputMixer<br/>(Per-Input Volume)"]
+        TAP_ANA --> MIX
+        TAP_USB --> MIX
+        TAP_SPDIF --> MIX
+
+        TAP_BT --> M_IN["Per-Input VolumeMeters"]
+        TAP_ANA --> M_IN
+        TAP_USB --> M_IN
+        TAP_SPDIF --> M_IN
+
+        MIX --> PRE["VolumeStream<br/>(EQ Auto Pre-Gain)"]
+        PRE --> EQ["ModifyingStream<br/>(10-Band TPT SVF EQ)"]
+        EQ -.->|"Auto-track max EQ boost"| PRE
+        EQ --> VOL["VolumeStream<br/>(Master Vol & Pan)"]
+        VOL --> TAP_OUT["MultiOutput"]
+
+        TAP_OUT --> OUT_DAC["I2SStream (Codec Leader)"] --> CODEC_DAC["TAC5242 DAC -> Amp"]
+        TAP_OUT --> M_OUT["Output L/R VolumeMeters"]
+
+        TAP_BT -.-> FFT_SEL["FFT Source Mux<br/>(Atomic FftSource Gate)"]
+        TAP_ANA -.-> FFT_SEL
+        TAP_USB -.-> FFT_SEL
+        TAP_SPDIF -.-> FFT_SEL
+        TAP_OUT -.-> FFT_SEL
+        FFT_SEL --> MERGE["InputMerge (L+R)"] --> DECIM["ResampleStream<br/>(96k -> 48k Mono)"] --> FFT["Low-Priority FFT Task<br/>AudioRealFFT (2048-pt) -> 64 Log dB Bins"]
+    end
+```
+
+### Hardware Notes
+* **Octal PSRAM must remain disabled:** Although the `ESP32-S3-WROOM-1U-N16R8` includes 8 MB of Octal (OPI) PSRAM, PSRAM **cannot** be enabled because Octal PSRAM reserves **GPIO 35, 36, and 37**, which are wired to `SPDIF` (35), `LCD reset n` (36), and `LCD RS` (37). Do **not** use `-DBOARD_HAS_PSRAM`, `CONFIG_SPIRAM=y`, `"psram_type": "opi"`, or `"memory_type": "qio_opi"` (`board_build.arduino.memory_type = qio_opi`).
+* **I2S peripheral budget (2 ports total on ESP32-S3):**
+  * **`I2S_NUM_0`:** Dedicated to the TI TAC5242 codec in **full-duplex (`RXTX_MODE`)** leader configuration—both Analog Input (ADC) and Analog Output (DAC) share this single I2S interface (`BCLK`=5, `WCLK`=6, `DOUT`=7, `DIN`=15). Do not instantiate separate `I2SStream` ports for Codec RX and TX.
+  * **`I2S_NUM_1`:** Dedicated to Bluetooth I2S (`BCLK`=16, `WCLK`=17, `DIN`=18) in leader configuration.
+* **SPDIF peripheral:** `SPDIFInputESP32` uses the ESP32-S3 **RMT (Remote Control)** peripheral on `GPIO 35` to decode S/PDIF pulse timings into PCM, so it does not consume an I2S peripheral.
+* **Debug, flashing, and USB OTG mode:** Flashing and serial debugging are performed over the dedicated **UART0 (`TXD0` / `RXD0`)** interface, **not** over USB. `GPIO 19` (`USB D-`) and `GPIO 20` (`USB D+`) are dedicated to USB Audio (`USBStream` / TinyUSB). Build flags must configure USB-OTG mode and keep `Serial` on UART0:
+  * `-DARDUINO_USB_MODE=0` (enables USB-OTG / TinyUSB instead of Hardware CDC/JTAG)
+  * `-DARDUINO_USB_CDC_ON_BOOT=0` (keeps `Serial` mapped to UART0 on `TXD0`/`RXD0`)
+* **Amplifier power-up sequence:** `GPIO 42` (`Amplifier Reset n`) has an external pull-down resistor that holds the amplifier safely in reset during boot.
+  1. Configure `GPIO 42` as `OUTPUT` driven `LOW` immediately at boot.
+  2. Initialize `I2S_NUM_0` (Codec full-duplex `RXTX_MODE`) and confirm clocks are running with silence on the DAC output.
+  3. Wait briefly for codec/rail settling (e.g., 50–100 ms), then drive `GPIO 42` `HIGH` to release the amplifier without a turn-on pop.
+* **Unused Bluetooth I2S DOUT (`GPIO 8`):** Host `GPIO 8` (`Bluetooth I2S DOUT`) is intentionally wired to ESP32-BT `GPIO 14` (`I2S DIN`) for potential future bidirectional audio, but is currently unused. Configure Host `GPIO 8` as `OUTPUT` driven **`LOW`** (do not assign it to `I2S_NUM_1` TX); ESP32-BT keeps its internal pull-down enabled on `GPIO 14`.
+* **Encoder pull-ups:** `GPIO 1`, `GPIO 2`, and `GPIO 9` have external pull-ups. Disable internal pull-ups in `ESP32Encoder` (`ESP32Encoder::useInternalWeakPullResistors = puType::none;`).
+
+### Core Assignment
+* **Core 1 (Real-Time Audio):** Runs the 96 kHz / 32-bit audio task at high FreeRTOS priority (`I2S_NUM_0` Codec RX/TX, `I2S_NUM_1` BT RX, `USBStream`, `SPDIFInputESP32` RMT decoding, `AdaptiveResamplingStream`s, `InputMixer`, EQ auto pre-gain, 10-band TPT SVF EQ, master `VolumeStream`, `VolumeMeter`s, and copying decimated 48 kHz mono samples into a lock-free ring/double buffer for FFT).
+* **Core 0 (System / Comms / UI / Monitoring):** Runs Wi-Fi/AP + captive portal DNS, `esp_http_server` (own Core 0 httpd FreeRTOS task via `config.core_id = 0`), a **low-priority FFT task** (`AudioRealFFT` 2048-pt + 64-bin log-dB reduction into the shared snapshot so the ~1.2 ms FFT burst never jitters Core 1), LCD rendering (`TFT_eSPI`), capacitive touch (`bb_captouch`), rotary encoder/button polling (`ESP32Encoder` + `Bounce2`), Control/Status GPIO & amp fault-retry monitoring, and debounced NVS persistence. Shared parameters are passed to Core 1 via lock-free atomics / double-buffered structs.
+
+
+### Pinout
+
+| Pin | Function | Direction | Pull Resistors |
+| --- | --- | --- | --- |
+| 4 | Codec error latch | Input | None (driven by error latch; no internal pull) |
+| 5 | Codec I2S BCLK | Output | External pull-up (no internal pull) |
+| 6 | Codec I2S WCLK | Output | External pull-up (no internal pull) |
+| 7 | Codec I2S DOUT | Output | External pull-up (no internal pull) |
+| 15 | Codec I2S DIN | Input | External pull-up (no internal pull) |
+| 16 | Bluetooth I2S BCLK | Output | None (no internal pull) |
+| 17 | Bluetooth I2S WCLK | Output | None (no internal pull) |
+| 18 | Bluetooth I2S DIN | Input | None (driven by ESP32-BT; no internal pull) |
+| 8 | Bluetooth I2S DOUT | Output | None (drive `LOW`; unused) |
+| 19 | USB D- | Bidirectional | None (USB OTG differential pair; never enable internal pulls) |
+| 20 | USB D+ | Bidirectional | None (USB OTG differential pair; never enable internal pulls) |
+| 9 | Encoder switch | Input | External pull-up (no internal pull) |
+| 10 | LCD SPI CSn | Output | None (no internal pull) |
+| 11 | LCD SPI MOSI | Output | None (no internal pull) |
+| 12 | LCD SPI SCLK | Output | None (no internal pull) |
+| 13 | LCD SPI MISO | Input | None (no internal pull) |
+| 14 | LCD CTP reset n | Output | External pull-down (holds CTP in reset at boot; no internal pull) |
+| 21 | LCD CTP interrupt n | Input | External pull-up (no internal pull) |
+| 47 | LCD CTP SCL | Output | External pull-up (I2C; no internal pull) |
+| 48 | LCD CTP SDA | Bidirectional | External pull-up (I2C; no internal pull) |
+| 35 | SPDIF | Input | External pull-up (no internal pull) |
+| 36 | LCD reset n | Output | External pull-down (holds LCD in reset at boot; no internal pull) |
+| 37 | LCD RS | Output | External pull-down (no internal pull) |
+| 38 | LCD backlight PWM | Output | External pull-down (keeps backlight off at boot; no internal pull) |
+| 39 | Amplifier fault n | Input | External pull-up (no internal pull) |
+| 40 | Audio jack detect | Input | Internal pull-down (no external pull; ensures LOW when jack is open/unplugged) |
+| 41 | Amplifier clip/OTW n | Input | External pull-up (no internal pull) |
+| 42 | Amplifier Reset n | Output | External pull-down (holds amp in reset at boot; no internal pull) |
+| 2 | Encoder A | Input | External pull-up (no internal pull) |
+| 1 | Encoder B | Input | External pull-up (no internal pull) |
+| 3 | JTAGMODE | Hardware Strap | External pull-up (do not override; no internal pull) |
+| 46 | BOOTMODE2 | Hardware Strap | External pull-down (do not override; no internal pull) |
+| 45 | SPIMODE | Hardware Strap | External pull-down (do not override; no internal pull) |
+| 0 | BOOTMODE | Hardware Strap | External pull-up (do not override; no internal pull) |
+
+
+## Codec Configuration
+
+The TI TAC5242 codec is hardware strapped in the following configuration (no MCLK pin required—derives internal clocks from BCLK in Target I2S mode; standard Philips I2S 32-bit MSB-first):
+
+| Pin | Hardware strap | Function |
+| --- | --- | --- |
+| MD0 | 0 Ohm to GND | Target I2S Mode |
+| MD1 | High | Target mode AVDD=3.3V, 32 bit samples, low latency phase filter|
+| MD2 | High | Target mode AVDD=3.3V, 32 bit samples, low latency phase filter |
+| MD3 | Low | Target I2S mode disabled input cap quick charge, HPF -3dB cutoff of 0.000021*fs |
+| MD4 | Low | Analog configuration of AC couple differential input and line level differential output |
+| MD5 | Low | Analog configuration of AC couple differential input and line level differential output |
