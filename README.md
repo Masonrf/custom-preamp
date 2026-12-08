@@ -19,7 +19,7 @@ This `README.md` is the primary architecture and hardware reference for AI codin
 * **Do NOT edit pinouts or hardware configurations** (pin tables, codec straps, pull resistor specs).
 * **Always keep `README.md` in sync** whenever architecture, module structure, features, or software contracts change.
 * **Core / IDF version:** This workspace builds on `framework-arduinoespressif32 4.x` (ESP-IDF `6.x`). Always use Arduino-ESP32 3.x/4.x APIs (e.g., `ledcAttach()`, not removed 2.x `ledcSetup()` / `ledcAttachPin()`).
-* **No full-screen 16-bit LCD sprites:** With PSRAM disabled, a 320x240 RGB565 `TFT_eSprite` (153.6 KB) will exhaust internal SRAM. Use direct partial/dirty-region redraws or small widget sprites (e.g., an 8-bit palette sprite for the FFT/EQ plot area, ~15–25 KB).
+* **PSRAM vs. internal SRAM allocation:** With 8 MB Octal PSRAM enabled, large non-real-time UI buffers (such as a full-screen 320x240 RGB565 `TFT_eSprite` at 153.6 KB via `setAttribute(PSRAM_ENABLE, true)`) can live in PSRAM, while Core 1 real-time audio buffers, DMA descriptors, and hot DSP state must remain in internal SRAM.
 * Never perform dynamic heap allocations (`malloc`/`new`/`String`), blocking I/O (I2C/SPI/NVS/Wi-Fi), or heavy locks inside the real-time audio loop on Core 1.
 
 ### Recommended Folder Structure
@@ -41,6 +41,8 @@ This `README.md` is the primary architecture and hardware reference for AI codin
 ```
 
 ### Useful PlatformIO Commands
+
+> **Note for AI agents:** PlatformIO (`pio`) and its toolchains/packages are installed outside this workspace under `~/.platformio` (on Windows: `%USERPROFILE%\.platformio\penv\Scripts\pio.exe`, which may not be on the default `PATH`). Running `pio` inside a workspace-restricted sandbox fails with access denied—run `pio` commands outside the sandbox (invoking `%USERPROFILE%\.platformio\penv\Scripts\pio.exe` directly if `pio` is not on `PATH`) so builds and tests can access `~/.platformio`.
 
 ```sh
 # Build individual environments
@@ -105,12 +107,12 @@ This is the ESP32 responsible for the bluetooth classic audio connection.
 | 26 | I2S WCLK | Input | None (driven by Host I2S leader; no internal pull) |
 | 27 | I2S DOUT | Output | None (no internal pull) |
 | 14 | I2S DIN | Input | Internal pull-down (Host GPIO 8 is unused; prevent floating) |
-| 12 | BOOTMODE_MTDI | Hardware Strap | External pull-down (do not override; no internal pull) |
-| 15 | BOOTMODE_MTDO | Hardware Strap | External pull-up (do not override; no internal pull) |
-| 2 | BOOTMODE2 | Hardware Strap | External pull-down (do not override; no internal pull) |
-| 0 | BOOTMODE | Hardware Strap | External pull-up (do not override; no internal pull) |
-| 16 | PSRAM_RSVD_PU | Hardware Strap | External pull-up (do not override; no internal pull) |
-| 5 | SDIO_TIMING | Hardware Strap | External pull-up (do not override; no internal pull) |
+| 12 | BOOTMODE_MTDI (`MTDI` / `VDD_SDIO` voltage select) | Hardware Strap | External pull-down (LOW = 3.3 V flash; do not override; no internal pull) |
+| 15 | BOOTMODE_MTDO (`MTDO` / ROM `U0TXD` log & SDIO timing) | Hardware Strap | External pull-up (HIGH = boot log enabled; do not override; no internal pull) |
+| 2 | BOOTMODE2 (`GPIO2` / Download boot mode) | Hardware Strap | External pull-down (LOW required for serial download; do not override; no internal pull) |
+| 0 | BOOTMODE (`GPIO0` / SPI vs. Download boot select) | Hardware Strap | External pull-up (HIGH = SPI boot, LOW = download; do not override; no internal pull) |
+| 16 | PSRAM_RSVD_PU (`U2RXD` / WROVER PSRAM `CS` reserved PU) | Hardware Strap | External pull-up (do not override; no internal pull) |
+| 5 | SDIO_TIMING (`GPIO5` / SDIO slave timing) | Hardware Strap | External pull-up (do not override; no internal pull) |
 
 
 ## ESP32-Host
@@ -192,8 +194,8 @@ This is the main ESP32 responsible for the system.
       * One instance of `AudioRealFFT` from audio tools with FFT size `2048` at `48 kHz`
         * `23.44 Hz` raw bin spacing
         * ~23.4 frames/s natural update rate
-        * ~1.2 ms compute time and ~32–48 KB internal SRAM
-        * `4096`-pt is avoided by default due to its ~64–96 KB SRAM footprint with PSRAM disabled
+        * ~1.2 ms compute time and ~32–48 KB RAM
+        * `2048`-pt is the default for responsive frame rate (~23.4 fps) and low compute time (`4096`-pt is also viable in PSRAM if finer low-frequency resolution is needed)
       * Monitoring only: compute magnitude in dB per bin and discard phase information
       * Average into 64 logarithmically spaced frequency bins once inside the shared FFT/monitoring processor
         * Publish the 64-bin array to a double-buffered, lock-free telemetry snapshot
@@ -371,11 +373,15 @@ flowchart LR
 ```
 
 ### Hardware Notes
-* **Octal PSRAM must remain disabled:** Although the `ESP32-S3-WROOM-1U-N16R8` includes 8 MB of Octal (OPI) PSRAM, PSRAM **cannot** be enabled because Octal PSRAM reserves **GPIO 35, 36, and 37**, which are wired to `SPDIF` (35), `LCD reset n` (36), and `LCD RS` (37). Do **not** use `-DBOARD_HAS_PSRAM`, `CONFIG_SPIRAM=y`, `"psram_type": "opi"`, or `"memory_type": "qio_opi"` (`board_build.arduino.memory_type = qio_opi`).
+* **Octal PSRAM enabled:** The `ESP32-S3-WROOM-1U-N16R8`'s 8 MB Octal (OPI) PSRAM is enabled via [`boards/preamp_board_host.json`](boards/preamp_board_host.json) (`"memory_type": "qio_opi"`, `"psram_type": "opi"`, `-DBOARD_HAS_PSRAM`). **GPIO 35, 36, and 37** are internally reserved for Octal PSRAM and left unconnected on the PCB—never assign them in firmware.
+* **Reused strapping pins (`GPIO 3`, `GPIO 45`, `GPIO 46`):**
+  * `GPIO 3` (`SPDIF` / `JTAGMODE`): The separate `SPDIF` pull-up was removed; the existing external pull-up on `GPIO 3` remains. Safe for an active input because factory-default `EFUSE_STRAP_JTAG_SEL = 0` ignores `GPIO 3` at boot.
+  * `GPIO 46` (`LCD reset n` / `BOOTMODE2`): The separate `LCD reset n` pull-down was removed; the existing external pull-down on `GPIO 46` remains, keeping `BOOTMODE2` LOW during reset and holding the LCD in reset until firmware initializes it.
+  * `GPIO 45` (`LCD RS` / `SPIMODE`): The separate `LCD RS` pull-down was removed; the existing external pull-down on `GPIO 45` remains, keeping `VDD_SPI` strapped to 3.3 V during reset.
 * **I2S peripheral budget (2 ports total on ESP32-S3):**
   * **`I2S_NUM_0`:** Dedicated to the TI TAC5242 codec in **full-duplex (`RXTX_MODE`)** leader configuration—both Analog Input (ADC) and Analog Output (DAC) share this single I2S interface (`BCLK`=5, `WCLK`=6, `DOUT`=7, `DIN`=15). Do not instantiate separate `I2SStream` ports for Codec RX and TX.
   * **`I2S_NUM_1`:** Dedicated to Bluetooth I2S (`BCLK`=16, `WCLK`=17, `DIN`=18) in leader configuration.
-* **SPDIF peripheral:** `SPDIFInputESP32` uses the ESP32-S3 **RMT (Remote Control)** peripheral on `GPIO 35` to decode S/PDIF pulse timings into PCM, so it does not consume an I2S peripheral.
+* **SPDIF peripheral:** `SPDIFInputESP32` uses the ESP32-S3 **RMT (Remote Control)** peripheral on `GPIO 3` to decode S/PDIF pulse timings into PCM, so it does not consume an I2S peripheral.
 * **Debug, flashing, and USB OTG mode:** Flashing and serial debugging are performed over the dedicated **UART0 (`TXD0` / `RXD0`)** interface, **not** over USB. `GPIO 19` (`USB D-`) and `GPIO 20` (`USB D+`) are dedicated to USB Audio (`USBStream` / TinyUSB). Build flags must configure USB-OTG mode and keep `Serial` on UART0:
   * `-DARDUINO_USB_MODE=0` (enables USB-OTG / TinyUSB instead of Hardware CDC/JTAG)
   * `-DARDUINO_USB_CDC_ON_BOOT=0` (keeps `Serial` mapped to UART0 on `TXD0`/`RXD0`)
@@ -415,9 +421,9 @@ flowchart LR
 | 21 | LCD CTP interrupt n | Input | External pull-up (no internal pull) |
 | 47 | LCD CTP SCL | Output | External pull-up (I2C; no internal pull) |
 | 48 | LCD CTP SDA | Bidirectional | External pull-up (I2C; no internal pull) |
-| 35 | SPDIF | Input | External pull-up (no internal pull) |
-| 36 | LCD reset n | Output | External pull-down (holds LCD in reset at boot; no internal pull) |
-| 37 | LCD RS | Output | External pull-down (no internal pull) |
+| 35 | Reserved (Octal PSRAM) | Internal / NC | None (unconnected; reserved for OPI PSRAM) |
+| 36 | Reserved (Octal PSRAM) | Internal / NC | None (unconnected; reserved for OPI PSRAM) |
+| 37 | Reserved (Octal PSRAM) | Internal / NC | None (unconnected; reserved for OPI PSRAM) |
 | 38 | LCD backlight PWM | Output | External pull-down (keeps backlight off at boot; no internal pull) |
 | 39 | Amplifier fault n | Input | External pull-up (no internal pull) |
 | 40 | Audio jack detect | Input | Internal pull-down (no external pull; ensures LOW when jack is open/unplugged) |
@@ -425,10 +431,10 @@ flowchart LR
 | 42 | Amplifier Reset n | Output | External pull-down (holds amp in reset at boot; no internal pull) |
 | 2 | Encoder A | Input | External pull-up (no internal pull) |
 | 1 | Encoder B | Input | External pull-up (no internal pull) |
-| 3 | JTAGMODE | Hardware Strap | External pull-up (do not override; no internal pull) |
-| 46 | BOOTMODE2 | Hardware Strap | External pull-down (do not override; no internal pull) |
-| 45 | SPIMODE | Hardware Strap | External pull-down (do not override; no internal pull) |
-| 0 | BOOTMODE | Hardware Strap | External pull-up (do not override; no internal pull) |
+| 3 | SPDIF (`JTAGMODE` / JTAG signal source strap) | Input | External pull-up (on `GPIO 3`; ignored at boot when `EFUSE_STRAP_JTAG_SEL = 0`; no internal pull) |
+| 46 | LCD reset n (`BOOTMODE2` / Boot mode & ROM log print strap) | Output | External pull-down (on `GPIO 46`; holds strap LOW and LCD in reset at boot; no internal pull) |
+| 45 | LCD RS (`SPIMODE` / `VDD_SPI` voltage select strap) | Output | External pull-down (on `GPIO 45`; LOW = 3.3 V `VDD_SPI` at boot; no internal pull) |
+| 0 | BOOTMODE (`GPIO0` / SPI vs. Joint Download boot strap) | Hardware Strap | External pull-up (HIGH = SPI boot, LOW = download; do not override; no internal pull) |
 
 
 ## Codec Configuration
