@@ -8,24 +8,11 @@ Clean PlatformIO workspace for the preamp ESP32-S3 main controller and ESP32 Blu
 - `esp32-bt`: ESP32 Bluetooth coprocessor firmware using custom board [`boards/preamp_board_bt.json`](boards/preamp_board_bt.json) (`src/bt/main.cpp`).
 
 
-## Agents
-
-This `README.md` is the primary architecture and hardware reference for AI coding agents working in this repository.
-
-### Guardrails
-* **Do NOT edit files in `.pio/`** (build artifacts and downloaded library dependencies).
-* **Do NOT edit files in `boards/`** unless explicit permission is given.
-* **Do NOT edit `platformio.ini`** unless explicit permission is given.
-* **Do NOT edit pinouts or hardware configurations** (pin tables, codec straps, pull resistor specs).
-* **Always keep `README.md` in sync** whenever architecture, module structure, features, or software contracts change.
-* **Core / IDF version:** This workspace builds on `framework-arduinoespressif32 4.x` (ESP-IDF `6.x`). Always use Arduino-ESP32 3.x/4.x APIs (e.g., `ledcAttach()`, not removed 2.x `ledcSetup()` / `ledcAttachPin()`).
-* **PSRAM vs. internal SRAM allocation:** With 8 MB Octal PSRAM enabled, large non-real-time UI buffers (such as a full-screen 320x240 RGB565 `TFT_eSprite` at 153.6 KB via `setAttribute(PSRAM_ENABLE, true)`) can live in PSRAM, while Core 1 real-time audio buffers, DMA descriptors, and hot DSP state must remain in internal SRAM.
-* Never perform dynamic heap allocations (`malloc`/`new`/`String`), blocking I/O (I2C/SPI/NVS/Wi-Fi), or heavy locks inside the real-time audio loop on Core 1.
-
-### Recommended Folder Structure
+## Folder Structure
 
 ```text
-├── boards/                  # Custom PlatformIO board definitions (do not edit without permission)
+├── AGENTS.md                # AI coding agent guardrails, sandbox notes, and Pi Pico Debugger HIL workflow
+├── boards/                  # Custom PlatformIO board definitions
 ├── include/                 # Shared headers (e.g., pins_host.h, pins_bt.h, config.h, telemetry.h)
 ├── src/
 │   ├── bt/                  # ESP32-BT firmware (A2DP -> ASRC -> I2S follower, heartbeat)
@@ -37,12 +24,12 @@ This `README.md` is the primary architecture and hardware reference for AI codin
 │       ├── ui/              # TFT_eSPI screens, menu system, bb_captouch input handling
 │       └── web/             # esp_http_server (HTTP + WS), Wi-Fi/AP manager, PROGMEM HTML/CSS/JS assets
 ├── test/                    # PlatformIO unit tests (e.g., native DSP/EQ math & peak-gain tests)
-└── platformio.ini           # PlatformIO environments & dependencies (do not edit without permission)
+├── tools/
+│   └── pico_debug.py        # Pi Pico Debugger automation (open-drain reset/bootmode, flash, UART log capture)
+└── platformio.ini           # PlatformIO environments & dependencies
 ```
 
-### Useful PlatformIO Commands
-
-> **Note for AI agents:** PlatformIO (`pio`) and its toolchains/packages are installed outside this workspace under `~/.platformio` (on Windows: `%USERPROFILE%\.platformio\penv\Scripts\pio.exe`, which may not be on the default `PATH`). Running `pio` inside a workspace-restricted sandbox fails with access denied—run `pio` commands outside the sandbox (invoking `%USERPROFILE%\.platformio\penv\Scripts\pio.exe` directly if `pio` is not on `PATH`) so builds and tests can access `~/.platformio`.
+## Useful PlatformIO Commands
 
 ```sh
 # Build individual environments
@@ -64,6 +51,8 @@ pio device monitor -e esp32-bt
 pio test
 pio run -t clean
 ```
+
+> For AI agent guardrails and Pi Pico Debugger flashing/testing procedures, see [`AGENTS.md`](AGENTS.md).
 
 # Detailed Information
 
