@@ -1,0 +1,194 @@
+#pragma once
+
+#include <stdint.h>
+
+#include "config.h"
+
+class AudioEngine;
+class BoardHw;
+
+class UiManager {
+public:
+    // Initializes TFT_eSPI (ILI9341V), PSRAM full-screen sprite, 32 kHz LEDC backlight PWM,
+    // and FT6336G capacitive touch (bb_captouch). Must be called from Core 0.
+    bool begin(BoardHw& hw, AudioEngine& audio);
+
+    // Launches the Core 0 UI rendering and input polling task.
+    bool startTask();
+
+    // Sets LCD backlight brightness (0..100%) using 32 kHz 10-bit LEDC PWM.
+    void setBacklightPercent(uint8_t percent);
+    uint8_t backlightPercent() const { return backlightPct_; }
+
+private:
+    static constexpr uint8_t kInputCount = 4;   // BT, Analog, USB, SPDIF
+    static constexpr uint8_t kSysHistLen = 60;  // 60 s rolling CPU & SRAM history @ 1 Hz
+
+    enum class EqFilterType : uint8_t {
+        Peak = 0,
+        LowShelf,
+        HighShelf,
+        LowPass,
+        HighPass,
+        Notch,
+        AllPass,
+        Count,
+    };
+
+    enum class EqParam : uint8_t {
+        Freq = 0,
+        Gain = 1,
+        Q    = 2,
+    };
+
+    enum class EqEditTarget : uint8_t {
+        None = 0,
+        Type,
+        Freq,
+        Gain,
+        Q,
+    };
+
+    enum class InputEditTarget : uint8_t {
+        None = 0,
+        Volume,
+        Pan,
+    };
+
+    enum class Screen : uint8_t {
+        Home = 0,
+        Inputs,
+        Equalizer,
+        Spectrum,
+        Meters,
+        System,
+    };
+
+    static void uiTaskTrampoline(void* arg);
+    void taskLoop();
+
+    void updateAudioMeters(uint32_t nowMs);
+    void sampleSystemStats(uint32_t nowMs);
+    void adjustActiveEqParam(int32_t steps, bool fineStep);
+    void triggerAmpResetFeedback(uint32_t nowMs);
+    void handleEncoder(int32_t delta, bool pressed);
+    void handleTouch(uint32_t nowMs);
+    void handleTap(int16_t x, int16_t y, bool isDrag);
+
+    void render();
+    void drawStatusPill(int16_t x, int16_t y, int16_t w, int16_t h,
+                        const char* text, uint16_t bg, uint16_t fg, uint16_t border);
+    void drawHwStatusBadges(int16_t rightX, int16_t y);
+    void drawSubHeader(const char* title, bool backFocused, bool showDefaultBadges);
+    void drawSidebarIcon(uint8_t idx, int16_t cx, int16_t cy, uint16_t col, uint16_t accentBg);
+    void drawVerticalMeter(int16_t x, int16_t y, int16_t w, int16_t h,
+                           float levelDb, float peakDb, uint16_t trackCol);
+    void drawVerticalFader(int16_t x, int16_t y, int16_t trackW, int16_t h,
+                           float norm01, uint16_t fillCol, bool focused, bool editing);
+    void drawPanControl(int16_t x, int16_t y, int16_t w, int16_t h,
+                        int8_t panPct, bool focused, bool editing);
+    void drawHorizontalSlider(int16_t x, int16_t y, int16_t w, int16_t h,
+                              float norm01, uint16_t fillCol, bool focused, bool editing);
+    void drawEqCurvePlot(int16_t gx, int16_t gy, int16_t gw, int16_t gh,
+                         bool showDots, bool overlayOnly);
+    void drawSparklineGraph(int16_t x, int16_t y, int16_t w, int16_t h,
+                            const uint8_t* primary, uint16_t priCol, uint16_t priFill,
+                            const uint8_t* secondary, uint16_t secCol);
+
+    void drawHomeScreen();
+    void drawInputsScreen();
+    void drawEqualizerScreen();
+    void drawSpectrumScreen();
+    void drawMetersScreen();
+    void drawSystemScreen();
+
+    float evalEqPreviewDb(float xNorm01) const;
+    float maxEqPreviewBoostDb() const;
+
+    void goToScreen(Screen next);
+    uint8_t focusCountForScreen(Screen s) const;
+
+    BoardHw*        hw_                   = nullptr;
+    AudioEngine*    audio_                = nullptr;
+
+    bool            spriteReady_          = false;
+    bool            touchReady_           = false;
+    bool            backlightReady_       = false;
+    uint8_t         backlightPct_         = LCD_BL_DEFAULT_PCT;
+
+    Screen          screen_               = Screen::Home;
+    bool            homeVolSelected_      = false; // true only when user presses to select Master Volume
+    int8_t          focusIdx_             = 7;     // Default cursor on Home Master Volume slider (unselected)
+
+    // 2-level hierarchical focus & edit state for Inputs / Mixer
+    int8_t          inputBoxActive_       = -1;   // -1 = box level, 0..3 = inside channel box
+    int8_t          inputSubFocus_        = 0;    // 0=Vol, 1=Pan, 2=Mute, 3=Done
+    InputEditTarget inputEditTarget_      = InputEditTarget::None;
+
+    // 2-level hierarchical focus & edit state for Equalizer
+    bool            eqInBandBox_          = false;
+    int8_t          eqSubFocus_           = 0;    // 0=Type, 1=Freq, 2=Gain, 3=Q, 4=Done
+    EqEditTarget    eqEditTarget_         = EqEditTarget::None;
+    EqParam         eqActiveParam_        = EqParam::Gain;
+
+    // System edit & visual feedback state
+    bool            editingBacklight_     = false;
+    uint32_t        ampResetFlashUntilMs_ = 0;
+
+    bool            homeEqOverlay_        = false;
+    bool            dirty_                = true;
+
+    // Preview/UI state (wired to DSP/NVS in upcoming phases)
+    float           masterVolDb_          = -20.0f;
+    bool            masterMuted_          = false;
+    float           inputVolDb_[kInputCount] = {0.0f, -12.0f, -6.0f, -24.0f};
+    int8_t          inputPan_[kInputCount]   = {0, 0, 0, 0};  // -100 (L) .. 0 (C) .. +100 (R)
+    bool            inputMuted_[kInputCount] = {false, false, false, true};
+    bool            eqBypassed_           = false;
+    bool            eqFftOverlay_         = true;
+    uint8_t         eqSelectedBand_       = 0;    // 0..9
+    EqFilterType    eqType_[EQ_BAND_COUNT] = {
+        EqFilterType::LowShelf,
+        EqFilterType::Peak, EqFilterType::Peak, EqFilterType::Peak, EqFilterType::Peak,
+        EqFilterType::Peak, EqFilterType::Peak, EqFilterType::Peak, EqFilterType::Peak,
+        EqFilterType::HighShelf,
+    };
+    float           eqFreqHz_[EQ_BAND_COUNT] = {
+        31.5f, 63.0f, 125.0f, 250.0f, 500.0f, 1000.0f, 2000.0f, 4000.0f, 8000.0f, 16000.0f
+    };
+    float           eqGainDb_[EQ_BAND_COUNT] = {0.0f};
+    float           eqQ_[EQ_BAND_COUNT] = {
+        0.70f, 1.00f, 1.00f, 1.00f, 1.00f, 1.00f, 1.00f, 1.00f, 1.00f, 0.70f
+    };
+    uint8_t         fftSourceIdx_         = 4;    // 0..4 (BT, ANA, USB, SPD, OUT)
+
+    // Live stereo meter smoothing & 1 s peak-hold (driven by AudioEngine)
+    float           liveLeftDb_           = -80.0f;
+    float           liveRightDb_          = -80.0f;
+    float           peakLeftDb_           = -80.0f;
+    float           peakRightDb_          = -80.0f;
+    uint32_t        peakLeftTimeMs_       = 0;
+    uint32_t        peakRightTimeMs_      = 0;
+
+    // Rolling 1 Hz CPU (Core 0 / Core 1) & RAM (Internal SRAM / PSRAM) telemetry history
+    uint8_t         cpu0Hist_[kSysHistLen]  = {0};
+    uint8_t         cpu1Hist_[kSysHistLen]  = {0};
+    uint8_t         sramHist_[kSysHistLen]  = {0};
+    uint8_t         psramHist_[kSysHistLen] = {0};
+    uint8_t         sysHistHead_          = 0;
+    uint8_t         sysHistCount_         = 0;
+    uint8_t         cpu0Pct_              = 0;
+    uint8_t         cpu1Pct_              = 0;
+    uint8_t         sramUsedPct_          = 0;
+    uint8_t         psramUsedPct_         = 0;
+    uint64_t        lastSysSampleUs_      = 0;
+    uint32_t        lastIdleRun0_         = 0;
+    uint32_t        lastIdleRun1_         = 0;
+    uint32_t        lastSysTickMs_        = 0;
+
+    // Touch edge / drag tracking
+    bool            touchWasDown_         = false;
+    uint32_t        lastTouchUpMs_        = 0;
+    uint32_t        lastRenderMs_         = 0;
+    uint32_t        lastSlowTickMs_       = 0;
+};

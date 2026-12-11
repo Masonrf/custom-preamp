@@ -238,8 +238,12 @@ def cmd_flash(args: argparse.Namespace) -> int:
 
     try:
         upload_cmd = [pio, "run", "-e", env_name, "-t", "nobuild", "-t", "upload", "--upload-port", upload_port]
+        upload_env = os.environ.copy()
+        esptool_cfg = REPO_ROOT / "esptool.cfg"
+        if esptool_cfg.is_file():
+            upload_env.setdefault("ESPTOOL_CFGFILE", str(esptool_cfg))
         print(f"Uploading {env_name} over {upload_port}...")
-        upload_res = subprocess.run(upload_cmd, cwd=str(REPO_ROOT))
+        upload_res = subprocess.run(upload_cmd, cwd=str(REPO_ROOT), env=upload_env)
         if upload_res.returncode != 0:
             return upload_res.returncode
     finally:

@@ -13,7 +13,8 @@ Clean PlatformIO workspace for the preamp ESP32-S3 main controller and ESP32 Blu
 ```text
 ├── AGENTS.md                # AI coding agent guardrails, sandbox notes, and Pi Pico Debugger HIL workflow
 ├── boards/                  # Custom PlatformIO board definitions
-├── include/                 # Shared headers (e.g., pins_host.h, pins_bt.h, config.h, telemetry.h)
+├── esptool.cfg              # Keeps DTR asserted for esptool uploads over the Pi Pico CDC UART bridge
+├── include/                 # Shared headers (pins_host.h, pins_bt.h, config.h, telemetry.h)
 ├── src/
 │   ├── bt/                  # ESP32-BT firmware (A2DP -> ASRC -> I2S follower, heartbeat)
 │   │   └── main.cpp
@@ -25,7 +26,8 @@ Clean PlatformIO workspace for the preamp ESP32-S3 main controller and ESP32 Blu
 │       └── web/             # esp_http_server (HTTP + WS), Wi-Fi/AP manager, PROGMEM HTML/CSS/JS assets
 ├── test/                    # PlatformIO unit tests (e.g., native DSP/EQ math & peak-gain tests)
 ├── tools/
-│   └── pico_debug.py        # Pi Pico Debugger automation (open-drain reset/bootmode, flash, UART log capture)
+│   ├── display_ui_preview.html  # Standalone interactive 320x240 display UI & rotary encoder simulator
+│   └── pico_debug.py            # Pi Pico Debugger automation (open-drain reset/bootmode, flash, UART log capture)
 └── platformio.ini           # PlatformIO environments & dependencies
 ```
 
@@ -59,7 +61,7 @@ pio run -t clean
 These next sections describe what each processor and subsystem does.
 
 ## Libraries
-* Audio sources/sinks/processing/etc. - [Arduino Audio Tools](https://github.com/pschatzmann/arduino-audio-tools) (`v1.3.0`; `spdif` branch required for `SPDIFInputESP32`)
+* Audio sources/sinks/processing/etc. - [Arduino Audio Tools](https://github.com/pschatzmann/arduino-audio-tools) (`v1.3.0` on `esp32-bt`; `SPDIF` branch on `esp32-host` for `SPDIFInputESP32`)
 * Bluetooth audio - [ESP32-A2DP library](https://github.com/pschatzmann/ESP32-A2DP) (`v1.8.11`)
 * LCD Display - [TFT_eSPI](https://github.com/Bodmer/TFT_eSPI) (`v2.5.43`)
 * Capacitive Touch Panel - [bb_captouch](https://github.com/bitbank2/bb_captouch) (`v1.3.2`)
@@ -81,10 +83,10 @@ This is the ESP32 responsible for the bluetooth classic audio connection.
     * Includes format conversion to 32-bit
   * Send the converted audio over I2S to the host ESP32 using audio tools `I2SStream`
     * The host ESP32 is the I2S leader
-* Blink the heartbeat LED every 500ms
+* Blink the heartbeat LED in a double-pulse heartbeat pattern (~1 s cycle)
 
 ### Core Assignment
-* **Core 0:** Bluetooth Classic controller / Bluedroid stack (`A2DPStream`) and heartbeat LED task (500 ms blink).
+* **Core 0:** Bluetooth Classic controller / Bluedroid stack (`A2DPStream`) and heartbeat LED task (double-pulse heartbeat).
 * **Core 1:** Audio resampling/conversion (`AdaptiveResamplingStream` to 96 kHz / 32-bit) and `I2SStream` (follower) TX pipeline to ESP32-Host.
 
 ### Pinout
@@ -212,7 +214,7 @@ This is the main ESP32 responsible for the system.
     * 320x240 pixel RGB LCD
     * ILI9341V driver IC
     * Use `TFT_eSPI` library
-      * Configure via `-DUSER_SETUP_LOADED=1` build flags in `platformio.ini`
+      * Configure via `-DUSER_SETUP_LOADED=1` and `-DUSE_FSPI_PORT=1` build flags in `platformio.ini` (required on ESP32-S3 with Arduino-ESP32 4.x so `SPI_PORT` maps to `SPI2` registers instead of `0`)
       * Driver: `ILI9341_DRIVER`
       * Rotation: `1` for 320x240 landscape
       * Color order: `TFT_RGB`

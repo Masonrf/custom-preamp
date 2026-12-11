@@ -1,0 +1,1312 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Preamp ESP32 — Final Emerald Hybrid 320×240 UI</title>
+  <script src="https://www.gstatic.com/antigravity/web/dev/tailwindcss.min.js"></script>
+  <style>
+    :root {
+      --background: #0b0f14;
+      --foreground: #e8f5f2;
+      --card: #121923;
+      --border: #243446;
+      --muted-foreground: #8aa3b5;
+      --primary: #10b981;
+      --primary-foreground: #041812;
+      --error: #f43f5e;
+      --warning: #f59e0b;
+    }
+    canvas.lcd-screen { cursor: pointer; touch-action: none; }
+    .bezel {
+      background: linear-gradient(145deg, #1b1e24, #0d0f13);
+      box-shadow:
+        0 14px 32px rgba(0, 0, 0, 0.35),
+        inset 0 1px 0 rgba(255, 255, 255, 0.08),
+        inset 0 -1px 0 rgba(0, 0, 0, 0.6);
+    }
+    .knob-ring {
+      background: conic-gradient(from 0deg, #2a2f3a, #171a21, #353b48, #171a21, #2a2f3a);
+      box-shadow:
+        0 6px 14px rgba(0, 0, 0, 0.45),
+        inset 0 1px 1px rgba(255, 255, 255, 0.14);
+    }
+  </style>
+</head>
+<body class="bg-[var(--background)] text-[var(--foreground)] antialiased m-0 p-4 sm:p-6">
+  <div class="max-w-5xl mx-auto space-y-5">
+
+    <!-- Header -->
+    <div class="flex flex-wrap items-start justify-between gap-4 border-b border-[var(--border)] pb-4">
+      <div class="space-y-1">
+        <h1 class="text-lg sm:text-xl font-semibold tracking-tight">Preamp ESP32 — Emerald Hybrid 320×240 UI</h1>
+        <p class="text-xs sm:text-sm text-[var(--muted-foreground)]">
+          Solid emerald selection fill • Home input meters + FFT/EQ overlay + right master fader • Mixer pan + 2-level encoder nav • EQ 2-level band nav • AMP RESET green flash
+        </p>
+      </div>
+      <div class="flex flex-wrap items-center gap-1.5 text-xs">
+        <button id="btnMute" class="px-2.5 py-1 rounded-md border border-[var(--border)] hover:opacity-90">Mute</button>
+        <button id="btnFault" class="px-2.5 py-1 rounded-md border border-[var(--border)] hover:opacity-90">Amp Fault</button>
+        <button id="btnClip" class="px-2.5 py-1 rounded-md border border-[var(--border)] hover:opacity-90">Clip/OTW</button>
+        <button id="btnCodecErr" class="px-2.5 py-1 rounded-md border border-[var(--border)] hover:opacity-90">Codec Err</button>
+        <button id="btnWifi" class="px-2.5 py-1 rounded-md border border-[var(--border)] hover:opacity-90">WiFi: ON</button>
+        <button id="btnAudio" class="px-2.5 py-1 rounded-md border border-[var(--border)] hover:opacity-90">Audio Sim: ON</button>
+      </div>
+    </div>
+
+    <!-- Screen Tabs -->
+    <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-3 flex flex-wrap items-center justify-between gap-3 text-xs">
+      <div class="flex flex-wrap items-center gap-1.5">
+        <span class="text-[var(--muted-foreground)] font-medium mr-1">Screen:</span>
+        <div id="screenTabs" class="flex flex-wrap gap-1"></div>
+      </div>
+      <span id="encStateBadge" class="font-mono text-[11px] px-2 py-0.5 rounded bg-[var(--background)] border border-[var(--border)] text-[var(--muted-foreground)]"></span>
+    </div>
+
+    <!-- Interactive Preview + Rotary Encoder -->
+    <div class="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+      <div class="lg:col-span-8 bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 sm:p-5 flex flex-col items-center gap-4">
+        <div class="w-full flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--muted-foreground)]">
+          <span id="screenHeadline" class="font-semibold text-[var(--foreground)] text-sm">Home</span>
+          <span>320×240 native (2× scale) • Click/drag directly or use Rotary Encoder</span>
+        </div>
+
+        <div class="w-full flex flex-col sm:flex-row items-center justify-center gap-5">
+          <div class="bezel rounded-2xl p-3 sm:p-4 max-w-full overflow-x-auto">
+            <canvas id="lcd" width="640" height="480" class="lcd-screen rounded-md block w-full max-w-[640px] h-auto"></canvas>
+          </div>
+
+          <!-- Simulated Rotary Encoder -->
+          <div class="flex sm:flex-col items-center gap-3 shrink-0 bg-[var(--background)] border border-[var(--border)] rounded-xl p-3">
+            <div class="text-xs font-medium text-[var(--muted-foreground)] text-center">Rotary<br class="hidden sm:inline" /> Encoder</div>
+            <div id="knobDial" title="Scroll wheel to turn; click OK to press"
+                 class="knob-ring w-16 h-16 rounded-full relative flex items-center justify-center cursor-ns-resize select-none">
+              <div id="knobIndicator" class="w-1.5 h-4 bg-emerald-400 rounded-full absolute top-1.5 origin-[center_26px]"></div>
+              <button id="knobPressBtn" class="w-9 h-9 rounded-full bg-[#11141a] border border-white/15 text-[11px] text-slate-200 font-semibold hover:bg-[#1c222d] active:scale-95 transition">
+                OK
+              </button>
+            </div>
+            <div class="flex items-center gap-1.5">
+              <button id="encMinus" class="px-2.5 py-1 rounded bg-[var(--card)] border border-[var(--border)] text-xs font-mono hover:opacity-80">↺ -</button>
+              <button id="encPlus" class="px-2.5 py-1 rounded bg-[var(--card)] border border-[var(--border)] text-xs font-mono hover:opacity-80">+ ↻</button>
+            </div>
+            <div id="encHint" class="text-[11px] text-[var(--muted-foreground)] text-center max-w-[125px] leading-tight"></div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Contextual Screen Notes -->
+      <div class="lg:col-span-4 bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 space-y-4 text-xs sm:text-sm">
+        <div>
+          <div class="text-xs uppercase tracking-wider text-[var(--muted-foreground)] font-semibold mb-1">Screen Overview</div>
+          <p id="noteDesc" class="text-[var(--foreground)] leading-relaxed"></p>
+        </div>
+        <div class="border-t border-[var(--border)] pt-3">
+          <div class="text-xs uppercase tracking-wider text-[var(--muted-foreground)] font-semibold mb-1.5">Encoder Workflow</div>
+          <ul id="noteBullets" class="space-y-1.5 text-[var(--muted-foreground)] list-disc pl-4"></ul>
+        </div>
+      </div>
+    </div>
+
+    <!-- All 6 Screens Live Filmstrip -->
+    <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 space-y-3">
+      <div class="flex items-center justify-between">
+        <div class="text-xs font-semibold uppercase tracking-wider text-[var(--muted-foreground)]">All 6 Screens At a Glance (Live)</div>
+        <div class="text-xs text-[var(--muted-foreground)]">Click any thumbnail to inspect at 2×</div>
+      </div>
+      <div id="filmstrip" class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3"></div>
+    </div>
+
+  </div>
+
+<script>
+const SCREENS = [
+  {
+    id: 'home', label: 'Home',
+    desc: 'Compact 4-input vertical meters box (top-center, opens Meters), live 64-bin FFT with tap-to-overlay EQ curve (bottom-center), left 50 px sidebar, and right-hand Output L/R VU meters + Master Volume fader + MUTE pill.',
+    bullets: [
+      'Default: turning adjusts Master Volume directly; pressing enters Focus Mode.',
+      'Focus Mode turns the active item solid emerald: MIX, EQ, FFT, MTR, SYS, Input Meters (-> Meters), Spectrum (+EQ overlay), MUTE, and VOL (returns to Volume Mode).'
+    ]
+  },
+  {
+    id: 'inputs', label: 'Inputs / Mixer',
+    desc: 'Full-width 4-channel vertical mixing desk with vertical volume fader, dual L/R VU meters, center-detent PAN bar, and MUTE toggle per input.',
+    bullets: [
+      'Level 1: turn between < Back and channel boxes BT, ANA, USB, SPD (focused box fills solid emerald).',
+      'Press a channel box to enter Level 2 -> turn between VOL fader, PAN, MUTE, and < DONE.',
+      'Press VOL or PAN to enter amber Edit Mode; turn to adjust; press to exit.'
+    ]
+  },
+  {
+    id: 'eq', label: 'Equalizer',
+    desc: 'Full-width 10-band parametric EQ with live response curve, FFT overlay toggle, auto pre-gain, and per-band Type, Freq, Gain, and Q controls.',
+    bullets: [
+      'Level 1: turn across < Back, FFT+, EQ ON, and Band 1..10 pills (focused item fills solid emerald).',
+      'Press any Band 1..10 to enter Level 2 -> turn across TYPE, FREQ, GAIN, Q, and < DONE.',
+      'Press TYPE/FREQ/GAIN/Q for amber Edit Mode, or tap any tile + use − / + on touch.'
+    ]
+  },
+  {
+    id: 'spectrum', label: 'Spectrum (FFT)',
+    desc: 'Full-width 64-bin log spectrum analyzer (20 Hz–20 kHz) with 5 source tap pills.',
+    bullets: [
+      'Turn moves solid emerald focus across < Back and BT / ANA / USB / SPD / OUT without clobbering the active tap.',
+      'Press selects the focused tap or returns Home from < Back.'
+    ]
+  },
+  {
+    id: 'meters', label: 'Meters',
+    desc: 'Full-width 10-channel tall vertical VU meter bridge (BT, ANA, USB, SPD, OUT L/R) with calibrated dBFS ticks and 1 s peak hold.',
+    bullets: [
+      '< Back is highlighted solid emerald; press to return Home.'
+    ]
+  },
+  {
+    id: 'system', label: 'System / Status',
+    desc: '60-second rolling CPU (CPU0 / CPU1) and RAM (INT SRAM / EXT PSRAM) sparkline graphs, LCD backlight slider, AMP RESET button, and Wi-Fi IP / uptime box.',
+    bullets: [
+      'Turn across < Back, LCD Backlight, and AMP RESET (focused control fills solid emerald).',
+      'Pressing AMP RESET flashes bright green ("RESET SENT") briefly to confirm the button press.'
+    ]
+  }
+];
+
+const P = {
+  bg: '#080B0F', header: '#0F151D', card: '#131B25', cardHi: '#12342E',
+  border: '#243446', track: '#1A2532',
+  emerald: '#10B981', emeraldDim: 'rgba(16,185,129,0.22)', greenFlash: '#22C55E',
+  cyan: '#06B6D4', blue: '#38A5FF', orange: '#FB923C', amber: '#F59E0B', amberDim: 'rgba(245,158,11,0.18)',
+  red: '#F43F5E', text: '#E8F5F2', muted: '#7A96A8', darkText: '#041812',
+  fftBar: 'rgba(6,182,212,0.58)',
+};
+
+const EQ_FILTER_TYPES = ['Peak', 'Low Shelf', 'High Shelf', 'Low Pass', 'High Pass', 'Notch', 'All Pass'];
+const EQ_BANDS = [
+  { f: '31',  hz: 31.5,  gain:  3.0, q: 0.70, type: 'Low Shelf' },
+  { f: '63',  hz: 63,    gain:  1.5, q: 1.40, type: 'Peak' },
+  { f: '125', hz: 125,   gain: -2.0, q: 1.80, type: 'Peak' },
+  { f: '250', hz: 250,   gain: -1.0, q: 1.20, type: 'Peak' },
+  { f: '500', hz: 500,   gain:  0.0, q: 1.00, type: 'Peak' },
+  { f: '1k',  hz: 1000,  gain:  0.5, q: 1.00, type: 'Peak' },
+  { f: '2k',  hz: 2000,  gain:  2.5, q: 1.60, type: 'Peak' },
+  { f: '4k',  hz: 4000,  gain:  1.0, q: 2.00, type: 'Peak' },
+  { f: '8k',  hz: 8000,  gain: -1.5, q: 1.20, type: 'Peak' },
+  { f: '16k', hz: 16000, gain:  2.0, q: 0.70, type: 'High Shelf' },
+];
+
+const HIST_LEN = 48;
+const histCpu0  = Array.from({ length: HIST_LEN }, (_, i) => 14 + Math.sin(i * 0.25) * 4 + (i % 9 === 0 ? 6 : 0));
+const histCpu1  = Array.from({ length: HIST_LEN }, (_, i) => 38 + Math.sin(i * 0.18 + 1) * 3.5);
+const histSram  = Array.from({ length: HIST_LEN }, (_, i) => 42 + Math.sin(i * 0.12) * 2.5 + (i > 30 ? 3 : 0));
+const histPsram = Array.from({ length: HIST_LEN }, (_, i) => 5 + Math.sin(i * 0.08) * 0.8);
+
+const state = {
+  screen: 'home',
+  audioSim: true,
+  masterVolDb: -18.5,
+  muted: false,
+  eqOn: true,
+  eqFftOverlay: true,
+  eqBand: 2,
+  fftSource: 4,
+  ampFault: false,
+  ampClip: false,
+  codecErr: false,
+  wifiConnected: true,
+  analogJack: true,
+  backlight: 65,
+  homeVolSelected: false, // Default: cursor on Volume slider (7), NOT selected
+  focusIdx: 7,
+  // 2-level Mixer state
+  inputBoxActive: -1,
+  inputSubFocus: 0,     // 0=Vol, 1=Pan, 2=Mute, 3=Done
+  inputEditTarget: 'none', // 'none'|'vol'|'pan'
+  // 2-level EQ state
+  eqInBandBox: false,
+  eqSubFocus: 0,        // 0=Type, 1=Freq, 2=Gain, 3=Q, 4=Done
+  eqEditTarget: 'none', // 'none'|'type'|'freq'|'gain'|'q'
+  eqActiveParam: 1,     // 0=Freq, 1=Gain, 2=Q
+  // System state
+  editingBacklight: false,
+  ampResetFlashUntil: 0,
+  knobAngle: 0,
+  homeEqOverlay: false,
+  inputs: [
+    { name: 'BT',  db: -4.0,  pan:   0, muted: false, active: true,  badge: 'LIVE' },
+    { name: 'ANA', db: -12.0, pan: -20, muted: false, active: true,  badge: 'JACK IN' },
+    { name: 'USB', db: -6.0,  pan:  15, muted: false, active: false, badge: 'PEND' },
+    { name: 'SPD', db: -24.0, pan:   0, muted: true,  active: false, badge: 'PEND' },
+  ],
+  meters: [
+    { l: -18, r: -19, pl: -12, pr: -13 },
+    { l: -38, r: -40, pl: -31, pr: -32 },
+    { l: -72, r: -72, pl: -72, pr: -72 },
+    { l: -80, r: -80, pl: -80, pr: -80 },
+    { l: -15, r: -16, pl: -9,  pr: -10 },
+  ],
+  fft: new Float32Array(64).fill(-65),
+  fftPeak: new Float32Array(64).fill(-60),
+  t: 0,
+  histAccum: 0,
+};
+
+const hitMaps = new WeakMap();
+function addHit(canvas, rect, action, onDrag) {
+  let list = hitMaps.get(canvas);
+  if (!list) { list = []; hitMaps.set(canvas, list); }
+  list.push({ ...rect, action, onDrag });
+}
+
+function fmtPan(pan) {
+  if (pan === 0) return 'C';
+  return pan < 0 ? `L${-pan}` : `R${pan}`;
+}
+
+function evalEqCurve(x) {
+  if (!state.eqOn) return 0;
+  let sum = 0;
+  const f = 20 * Math.pow(10, x * 3);
+  for (let i = 0; i < EQ_BANDS.length; i++) {
+    const b = EQ_BANDS[i];
+    const bx = Math.log10(b.hz / 20) / 3;
+    const q = Math.max(0.1, b.q);
+    if (b.type === 'Low Pass') {
+      const r = f / b.hz, r2 = r * r;
+      const denom = Math.sqrt(Math.pow(1 - r2, 2) + Math.pow(r / q, 2));
+      sum += 20 * Math.log10(Math.max(0.01, 1 / Math.max(0.05, denom)));
+    } else if (b.type === 'High Pass') {
+      const r = b.hz / f, r2 = r * r;
+      const denom = Math.sqrt(Math.pow(1 - r2, 2) + Math.pow(r / q, 2));
+      sum += 20 * Math.log10(Math.max(0.01, 1 / Math.max(0.05, denom)));
+    } else if (b.type === 'Notch') {
+      const sigma = 0.045 / Math.sqrt(q);
+      sum -= 18 * Math.exp(-0.5 * Math.pow((x - bx) / sigma, 2));
+    } else if (b.type === 'All Pass') {
+      continue;
+    } else {
+      if (Math.abs(b.gain) < 0.05) continue;
+      if (b.type === 'Low Shelf') sum += b.gain / (1 + Math.exp((x - bx) * (12 + 8 * Math.min(q, 3))));
+      else if (b.type === 'High Shelf') sum += b.gain / (1 + Math.exp(-(x - bx) * (12 + 8 * Math.min(q, 3))));
+      else sum += b.gain * Math.exp(-0.5 * Math.pow((x - bx) / (0.095 / Math.sqrt(q)), 2));
+    }
+  }
+  return Math.max(-18, Math.min(18, sum));
+}
+
+function maxEqBoost() {
+  if (!state.eqOn) return 0;
+  let m = 0;
+  for (let i = 0; i <= 48; i++) m = Math.max(m, evalEqCurve(i / 48));
+  return m;
+}
+
+function adjustActiveEqParam(steps, fine) {
+  const b = EQ_BANDS[state.eqBand];
+  if (state.eqActiveParam === 0) {
+    let hz = Math.max(20, Math.min(20000, b.hz * Math.pow(fine ? 1.059463 : 1.122462, steps)));
+    if (hz >= 1000) hz = Math.round(hz / 10) * 10;
+    else if (hz >= 100) hz = Math.round(hz);
+    else hz = Math.round(hz * 2) / 2;
+    b.hz = hz;
+    b.f = hz >= 10000 ? `${Math.round(hz / 1000)}k` : (hz >= 1000 ? `${(hz / 1000).toFixed(1)}k` : `${Math.round(hz)}`);
+  } else if (state.eqActiveParam === 1) {
+    const step = fine ? 0.5 : 1.5;
+    b.gain = Math.max(-18, Math.min(18, Math.round((b.gain + steps * step) * 2) / 2));
+  } else {
+    let q = b.q;
+    const count = Math.abs(steps), dir = steps > 0 ? 1 : -1;
+    for (let i = 0; i < count; i++) {
+      let dq = fine ? 0.1 : 0.2;
+      if (q >= 4 || (dir < 0 && q > 4)) dq = fine ? 0.25 : 0.5;
+      else if (q < 1 || (dir < 0 && q <= 1)) dq = fine ? 0.05 : 0.1;
+      q += dir * dq;
+    }
+    b.q = Math.max(0.1, Math.min(10, Math.round(q * 20) / 20));
+  }
+}
+
+function stepSim(dt) {
+  state.t += dt;
+  const t = state.t;
+  const beat = Math.pow(0.5 + 0.5 * Math.sin(t * 5.2), 3);
+  const groove = 0.5 + 0.5 * Math.sin(t * 2.1 + 0.7);
+  const shimmer = 0.5 + 0.5 * Math.sin(t * 11.7);
+
+  for (let i = 0; i < 5; i++) {
+    let tl = -80, tr = -80;
+    if (state.audioSim) {
+      if (i === 0 && !state.inputs[0].muted) {
+        const g = state.inputs[0].db * 0.4;
+        const pL = state.inputs[0].pan > 0 ? -state.inputs[0].pan * 0.18 : 0;
+        const pR = state.inputs[0].pan < 0 ? state.inputs[0].pan * 0.18 : 0;
+        tl = -24 + beat * 17 + groove * 6 + g + pL + Math.sin(t * 17) * 2.5;
+        tr = -25 + beat * 16 + groove * 6.5 + g + pR + Math.cos(t * 15) * 2.5;
+      } else if (i === 1 && state.analogJack && !state.inputs[1].muted) {
+        const g = state.inputs[1].db * 0.35;
+        tl = -38 + groove * 14 + shimmer * 5 + g;
+        tr = -39 + groove * 13 + shimmer * 5 + g;
+      } else if (i === 2 && !state.inputs[2].muted) {
+        tl = -73 + Math.sin(t * 3) * 2; tr = -73 + Math.cos(t * 3) * 2;
+      } else if (i === 4 && !state.muted) {
+        const vo = state.masterVolDb * 0.45;
+        tl = Math.max(-80, Math.min(-1, -17 + beat * 15 + groove * 5 + vo + Math.sin(t * 19) * 2));
+        tr = Math.max(-80, Math.min(-1, -18 + beat * 14.5 + groove * 5.5 + vo + Math.cos(t * 16) * 2));
+      }
+    }
+    const m = state.meters[i];
+    const dec = 28 * dt;
+    m.l = tl > m.l ? m.l + (tl - m.l) * 0.55 : Math.max(-80, m.l - dec);
+    m.r = tr > m.r ? m.r + (tr - m.r) * 0.55 : Math.max(-80, m.r - dec);
+    m.pl = m.l >= m.pl ? m.l : Math.max(m.l, m.pl - 7 * dt);
+    m.pr = m.r >= m.pr ? m.r : Math.max(m.r, m.pr - 7 * dt);
+  }
+
+  for (let b = 0; b < 64; b++) {
+    let tgt = -78;
+    if (state.audioSim && !(state.fftSource === 4 && state.muted)) {
+      const x = b / 63;
+      const bass = Math.exp(-Math.pow((x - 0.14) / 0.12, 2)) * (26 + beat * 28);
+      const mid  = Math.exp(-Math.pow((x - 0.44) / 0.18, 2)) * (18 + groove * 18);
+      const hi   = Math.exp(-Math.pow((x - 0.74) / 0.16, 2)) * (12 + shimmer * 16);
+      const rip  = Math.sin(b * 0.65 + t * 7.5) * 4.5 + Math.cos(b * 1.1 - t * 5.2) * 3;
+      const eqB  = (state.fftSource === 4 && state.eqOn) ? evalEqCurve(x) * 0.65 : 0;
+      const sc   = state.fftSource === 1 ? 0.55 : (state.fftSource === 2 || state.fftSource === 3 ? 0.08 : 1.0);
+      tgt = -74 + (bass + mid + hi + rip) * sc + eqB;
+    }
+    tgt = Math.max(-80, Math.min(-2, tgt));
+    state.fft[b] = tgt > state.fft[b] ? state.fft[b] + (tgt - state.fft[b]) * 0.45 : Math.max(-80, state.fft[b] - 24 * dt);
+    state.fftPeak[b] = state.fft[b] >= state.fftPeak[b] ? state.fft[b] : Math.max(state.fft[b], state.fftPeak[b] - 8 * dt);
+  }
+
+  state.histAccum += dt;
+  if (state.histAccum >= 0.45) {
+    state.histAccum = 0;
+    histCpu0.push(Math.max(6, Math.min(85, 16 + Math.sin(t * 0.9) * 5 + (Math.random() < 0.2 ? 12 : 0)))); histCpu0.shift();
+    histCpu1.push(Math.max(20, Math.min(80, 39 + Math.sin(t * 0.5) * 3 + (state.eqOn ? 6 : 0)))); histCpu1.shift();
+    histSram.push(Math.max(30, Math.min(75, 44 + Math.sin(t * 0.35) * 2.5 + (Math.random() - 0.5) * 2))); histSram.shift();
+    histPsram.push(Math.max(2, Math.min(20, 5 + Math.sin(t * 0.2) * 0.8))); histPsram.shift();
+  }
+}
+
+// ============================================================================
+// Drawing Primitives
+// ============================================================================
+function rr(ctx, x, y, w, h, r) {
+  r = Math.min(r, w / 2, h / 2);
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.arcTo(x + w, y, x + w, y + h, r);
+  ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r);
+  ctx.arcTo(x, y, x + w, y, r);
+  ctx.closePath();
+}
+function fillRR(ctx, x, y, w, h, r, fill, stroke, lw = 1) {
+  rr(ctx, x, y, w, h, r);
+  if (fill) { ctx.fillStyle = fill; ctx.fill(); }
+  if (stroke) { ctx.strokeStyle = stroke; ctx.lineWidth = lw; ctx.stroke(); }
+}
+function txt(ctx, str, x, y, font, color, align = 'left', baseline = 'middle') {
+  ctx.font = font; ctx.fillStyle = color; ctx.textAlign = align; ctx.textBaseline = baseline;
+  ctx.fillText(str, x, y);
+}
+function pill(ctx, x, y, w, h, label, bg, fg, border = null, font = 'bold 7.5px ui-monospace, monospace') {
+  fillRR(ctx, x, y, w, h, 3, bg, border);
+  txt(ctx, label, x + w / 2, y + h / 2 + 0.5, font, fg, 'center', 'middle');
+}
+function dbNorm(db) { return Math.max(0, Math.min(1, (db + 80) / 80)); }
+
+function drawVerticalMeter(ctx, x, y, w, h, db, peakDb, trackCol = P.track) {
+  fillRR(ctx, x, y, w, h, 2, trackCol);
+  const n = dbNorm(db);
+  const segs = Math.max(8, Math.floor(h / (h < 50 ? 3.2 : 4.2)));
+  const gap = 1.2;
+  const sh = (h - 2 - gap * (segs - 1)) / segs;
+  const lit = Math.round(n * segs);
+  for (let i = 0; i < lit; i++) {
+    const frac = i / segs;
+    const col = frac > 0.91 ? P.red : (frac > 0.77 ? P.amber : P.emerald);
+    const sy = y + h - 1 - (i + 1) * sh - i * gap;
+    ctx.fillStyle = col;
+    ctx.fillRect(x + 1, sy, w - 2, Math.max(1, sh));
+  }
+  const pn = dbNorm(peakDb);
+  if (pn > 0.03) {
+    const py = y + h - pn * h;
+    ctx.fillStyle = P.text;
+    ctx.fillRect(x, Math.max(y, py - 1), w, 2);
+  }
+}
+
+function drawVerticalFader(ctx, x, y, trackW, h, norm, fillCol, focused, editing) {
+  if (editing) {
+    fillRR(ctx, x - 7, y - 3, trackW + 14, h + 6, 4, P.emerald);
+  } else if (focused) {
+    fillRR(ctx, x - 7, y - 3, trackW + 14, h + 6, 4, null, P.emerald, 1.5);
+  }
+  for (let i = 0; i <= 8; i++) {
+    const ty = y + (h * i) / 8;
+    ctx.fillStyle = editing ? P.darkText : (i % 2 === 0 ? P.border : P.track);
+    ctx.fillRect(x - 5, ty, i % 2 === 0 ? 4 : 2, 1);
+  }
+  fillRR(ctx, x, y, trackW, h, 3, editing ? P.bg : P.track);
+  const fh = Math.max(0, norm * h);
+  if (fh > 2) fillRR(ctx, x + 1, y + h - fh, trackW - 2, fh, 2, editing ? P.text : fillCol);
+  const ky = Math.max(y + 5, Math.min(y + h - 5, y + h - fh));
+  fillRR(ctx, x - 5, ky - 5, trackW + 10, 10, 3, P.text, P.bg, 1);
+  ctx.fillStyle = P.bg;
+  ctx.fillRect(x - 2, ky - 0.5, trackW + 4, 1.2);
+}
+
+function drawPanControl(ctx, x, y, w, h, pan, focused, editing) {
+  const bg  = editing ? P.emerald : P.track;
+  const fg  = editing ? P.darkText : P.text;
+  const sub = editing ? P.darkText : (focused ? P.emerald : P.muted);
+  fillRR(ctx, x, y, w, h, 4, bg, editing ? null : (focused ? P.emerald : P.border), focused ? 1.5 : 1);
+  txt(ctx, 'PAN', x + 4, y + 6, 'bold 6.5px ui-monospace, monospace', sub, 'left');
+  txt(ctx, fmtPan(pan), x + w - 4, y + 6, 'bold 7px ui-monospace, monospace', fg, 'right');
+
+  const bx = x + 5, bw = w - 10, by = y + 15, mid = bx + bw / 2;
+  fillRR(ctx, bx, by, bw, 5, 2, P.bg);
+  ctx.fillStyle = sub; ctx.fillRect(mid, by - 1, 1, 7);
+  const kx = bx + ((pan + 100) / 200) * bw;
+  if (Math.abs(kx - mid) > 0.5) {
+    ctx.fillStyle = editing ? P.text : P.cyan;
+    ctx.fillRect(Math.min(kx, mid), by + 1, Math.abs(kx - mid), 3);
+  }
+  ctx.fillStyle = P.text;
+  ctx.fillRect(kx - 1.5, by - 1, 3, 7);
+}
+
+function drawHSlider(ctx, x, y, w, h, norm, fillCol, focused, editing) {
+  fillRR(ctx, x, y, w, h, h / 2, editing ? P.bg : P.track, editing ? null : P.border);
+  if (norm > 0.01) fillRR(ctx, x, y, Math.max(h, norm * w), h, h / 2, fillCol);
+  const kx = Math.max(x + 4, Math.min(x + w - 4, x + norm * w));
+  fillRR(ctx, kx - 4, y - 2, 8, h + 4, 3, P.text);
+}
+
+function drawEqCurvePath(ctx, gx, gy, gw, gh, showDots, overlayOnly) {
+  const zeroY = gy + gh / 2;
+  ctx.strokeStyle = P.border; ctx.lineWidth = 1;
+  ctx.beginPath(); ctx.moveTo(gx, zeroY); ctx.lineTo(gx + gw, zeroY); ctx.stroke();
+
+  if (!overlayOnly) {
+    ctx.beginPath();
+    ctx.moveTo(gx, zeroY);
+    for (let i = 0; i <= gw; i += 2) ctx.lineTo(gx + i, zeroY - (evalEqCurve(i / gw) / 18) * (gh * 0.45));
+    ctx.lineTo(gx + gw, zeroY); ctx.closePath();
+    ctx.fillStyle = P.emeraldDim; ctx.fill();
+  }
+
+  ctx.beginPath();
+  for (let i = 0; i <= gw; i += 2) {
+    const y = zeroY - (evalEqCurve(i / gw) / 18) * (gh * 0.45);
+    if (i === 0) ctx.moveTo(gx + i, y); else ctx.lineTo(gx + i, y);
+  }
+  ctx.strokeStyle = state.eqOn ? P.emerald : P.muted;
+  ctx.lineWidth = 2; ctx.stroke();
+
+  if (showDots) {
+    const bandActive = state.eqInBandBox || state.focusIdx >= 3;
+    EQ_BANDS.forEach((b, idx) => {
+      const bx = gx + (Math.log10(b.hz / 20) / 3) * gw;
+      const by = zeroY - (evalEqCurve((bx - gx) / gw) / 18) * (gh * 0.45);
+      const sel = bandActive && idx === state.eqBand;
+      ctx.beginPath(); ctx.arc(bx, by, sel ? 4 : 2.2, 0, Math.PI * 2);
+      ctx.fillStyle = sel ? '#fff' : (state.eqOn ? P.emerald : P.muted);
+      ctx.fill();
+      if (sel) { ctx.strokeStyle = P.emerald; ctx.lineWidth = 1.5; ctx.stroke(); }
+    });
+  }
+}
+
+function drawStatusBadges(ctx, xRight, y) {
+  const dacX = xRight - 67;
+  pill(ctx, dacX, y, 67, 14, state.codecErr ? 'CODEC ERR!' : 'CODEC ERR',
+       state.codecErr ? P.red : P.card, state.codecErr ? '#fff' : P.emerald,
+       state.codecErr ? P.red : P.border, 'bold 7px ui-monospace, monospace');
+
+  const clipX = dacX - 88;
+  pill(ctx, clipX, y, 85, 14, state.ampClip ? 'AMP CLIP/OTW!' : 'AMP CLIP/OTW',
+       state.ampClip ? P.amber : P.card, state.ampClip ? P.darkText : P.emerald,
+       state.ampClip ? P.amber : P.border, 'bold 7px ui-monospace, monospace');
+
+  const ampX = clipX - 71;
+  const flash = performance.now() < state.ampResetFlashUntil;
+  let t = state.ampFault ? 'AMP FAULT!' : 'AMP FAULT';
+  let bg = state.ampFault ? P.red : P.card;
+  let fg = state.ampFault ? '#fff' : P.emerald;
+  let brd = state.ampFault ? P.red : P.border;
+  if (flash) { t = 'AMP RST'; bg = P.greenFlash; fg = P.darkText; brd = P.greenFlash; }
+  pill(ctx, ampX, y, 68, 14, t, bg, fg, brd, 'bold 7px ui-monospace, monospace');
+}
+
+function drawSubHeader(ctx, canvas, title, backFocused, rightExtra = null) {
+  // Row 1 (y=0..18): Consistent top HW status bar across every screen
+  ctx.fillStyle = P.header; ctx.fillRect(0, 0, 320, 38);
+  txt(ctx, 'mason-preamp', 6, 9, 'bold 7.5px ui-monospace, monospace', P.muted, 'left');
+  drawStatusBadges(ctx, 317, 2);
+  ctx.fillStyle = P.track; ctx.fillRect(0, 18, 320, 1);
+
+  // Row 2 (y=19..38): < Back + Page Title
+  fillRR(ctx, 4, 20, 48, 17, 4, P.card, backFocused ? P.emerald : P.border, backFocused ? 1.8 : 1);
+  txt(ctx, '‹ Back', 28, 28.5, 'bold 9.5px sans-serif', backFocused ? P.emerald : P.text, 'center');
+  addHit(canvas, { x: 2, y: 18, w: 54, h: 22 }, () => { goHome(); });
+
+  txt(ctx, title, 58, 28.5, 'bold 11px sans-serif', P.text, 'left');
+  if (rightExtra) rightExtra();
+  ctx.fillStyle = P.border; ctx.fillRect(0, 38, 320, 1);
+}
+
+function drawSparkline(ctx, x, y, w, h, seriesList) {
+  fillRR(ctx, x, y, w, h, 3, P.bg, P.border);
+  ctx.strokeStyle = P.track; ctx.lineWidth = 1;
+  for (let r = 1; r <= 3; r++) {
+    const gy = y + (h * r) / 4;
+    ctx.beginPath(); ctx.moveTo(x + 1, gy); ctx.lineTo(x + w - 1, gy); ctx.stroke();
+  }
+  seriesList.forEach(({ data, color, fill }) => {
+    const stepX = (w - 4) / (data.length - 1);
+    if (fill) {
+      ctx.beginPath(); ctx.moveTo(x + 2, y + h - 2);
+      data.forEach((v, i) => ctx.lineTo(x + 2 + i * stepX, y + h - 2 - (Math.max(0, Math.min(100, v)) / 100) * (h - 4)));
+      ctx.lineTo(x + w - 2, y + h - 2); ctx.closePath();
+      ctx.fillStyle = fill; ctx.fill();
+    }
+    ctx.beginPath();
+    data.forEach((v, i) => {
+      const px = x + 2 + i * stepX, py = y + h - 2 - (Math.max(0, Math.min(100, v)) / 100) * (h - 4);
+      if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+    });
+    ctx.strokeStyle = color; ctx.lineWidth = 1.5; ctx.stroke();
+  });
+}
+
+// ============================================================================
+// SCREENS
+// ============================================================================
+function drawHome(ctx, canvas, interactive) {
+  // Full-width Top Header Strip (y=0..18 — identical to subpage Row 1)
+  ctx.fillStyle = P.header; ctx.fillRect(0, 0, 320, 19);
+  txt(ctx, 'mason-preamp', 6, 9.5, 'bold 7.5px ui-monospace, monospace', P.muted, 'left');
+  drawStatusBadges(ctx, 317, 2);
+  ctx.fillStyle = P.border; ctx.fillRect(0, 18, 320, 1);
+
+  // Left Sidebar (HOME ONLY, below top strip)
+  ctx.fillStyle = P.header; ctx.fillRect(0, 19, 50, 221);
+  ctx.fillStyle = P.border; ctx.fillRect(50, 19, 1, 221);
+
+  const nav = [
+    { id: 'inputs',   ico: '⇄', lbl: 'MIX' },
+    { id: 'eq',       ico: '∿', lbl: 'EQ'  },
+    { id: 'spectrum', ico: '▮', lbl: 'FFT' },
+    { id: 'meters',   ico: '≡', lbl: 'MTR' },
+    { id: 'system',   ico: '⚙', lbl: 'SYS' },
+  ];
+  nav.forEach((it, idx) => {
+    const y = 21 + idx * 44;
+    const focused = !state.homeVolSelected && state.focusIdx === idx;
+    if (focused) fillRR(ctx, 3, y, 44, 41, 5, P.card, P.emerald, 1.8);
+    txt(ctx, it.ico, 25, y + 14, 'bold 17px sans-serif', focused ? P.emerald : P.text, 'center');
+    txt(ctx, it.lbl, 25, y + 32, 'bold 10.5px ui-monospace, monospace', focused ? P.emerald : P.muted, 'center');
+    if (interactive) addHit(canvas, { x: 0, y: 19 + idx * 44, w: 50, h: 44 }, () => { goTo(it.id); });
+  });
+
+  const volSelected = state.homeVolSelected;
+  const plotFocus   = !state.homeVolSelected && state.focusIdx === 5;
+  const muteFocus   = !state.homeVolSelected && state.focusIdx === 6;
+  const volFocus    = !state.homeVolSelected && state.focusIdx === 7;
+
+  // Center-Top Card: Compact 4-Input Vertical Meters Box (passive live monitor)
+  fillRR(ctx, 56, 24, 178, 70, 6, P.card, P.border, 1);
+  txt(ctx, 'INPUT METERS', 63, 32, 'bold 7.5px ui-monospace, monospace', P.muted, 'left');
+
+  state.inputs.forEach((inp, i) => {
+    const gx = 65 + i * 42;
+    const m = state.meters[i];
+    drawVerticalMeter(ctx, gx,      41, 10, 38, inp.muted ? -80 : m.l, inp.muted ? -80 : m.pl, P.track);
+    drawVerticalMeter(ctx, gx + 12, 41, 10, 38, inp.muted ? -80 : m.r, inp.muted ? -80 : m.pr, P.track);
+    txt(ctx, inp.name, gx + 11, 86, 'bold 7.5px ui-monospace, monospace', inp.active && !inp.muted ? P.text : P.muted, 'center');
+  });
+
+  // Center-Bottom Card: Live FFT with EQ Curve Overlay (no text changes on toggle)
+  fillRR(ctx, 56, 100, 178, 134, 6, P.card, plotFocus ? P.emerald : P.border, plotFocus ? 1.8 : 1);
+  txt(ctx, 'SPECTRUM OUT', 63, 109, 'bold 7.5px ui-monospace, monospace', plotFocus ? P.emerald : P.muted, 'left');
+  if (interactive) addHit(canvas, { x: 56, y: 100, w: 178, h: 134 }, () => { state.homeEqOverlay = !state.homeEqOverlay; });
+
+  const gx = 62, gy = 119, gw = 166, gh = 97;
+  ctx.strokeStyle = P.track; ctx.lineWidth = 1;
+  for (let r = 1; r <= 3; r++) { ctx.beginPath(); ctx.moveTo(gx, gy + (gh * r) / 4); ctx.lineTo(gx + gw, gy + (gh * r) / 4); ctx.stroke(); }
+  [100, 300, 1000, 3000, 10000].forEach((hz) => {
+    const tx = gx + (Math.log10(hz / 20) / 3) * gw;
+    ctx.beginPath(); ctx.moveTo(tx, gy); ctx.lineTo(tx, gy + gh); ctx.stroke();
+  });
+  const bw = gw / 64;
+  for (let b = 0; b < 64; b++) {
+    const h = dbNorm(state.fft[b]) * gh;
+    ctx.fillStyle = P.fftBar;
+    ctx.fillRect(gx + b * bw, gy + gh - h, Math.max(1.5, bw - 0.8), h);
+    const ph = dbNorm(state.fftPeak[b]) * gh;
+    ctx.fillStyle = P.emerald;
+    ctx.fillRect(gx + b * bw, gy + gh - ph - 1, Math.max(1.5, bw - 0.8), 1.4);
+  }
+  if (state.homeEqOverlay) drawEqCurvePath(ctx, gx, gy, gw, gh, false, true);
+  [
+    { l: '20',  x: 60,  a: 'left'   },
+    { l: '100', x: 101, a: 'center' },
+    { l: '300', x: 127, a: 'center' },
+    { l: '1k',  x: 156, a: 'center' },
+    { l: '3k',  x: 179, a: 'center' },
+    { l: '10k', x: 202, a: 'center' },
+    { l: '20k', x: 231, a: 'right'  },
+  ].forEach((tk) => txt(ctx, tk.l, tk.x, 224, '6.5px ui-monospace, monospace', P.muted, tk.a));
+
+  // Right Column: Output L/R Vertical VU Meters (left) + Vertical Master Fader (right) + MUTE
+  fillRR(ctx, 240, 24, 74, 210, 6, P.card, P.border);
+  txt(ctx, 'OUT VU', 262, 34, 'bold 7.5px ui-monospace, monospace', P.muted, 'center');
+  if (volSelected) pill(ctx, 282, 28, 29, 12, 'VOL', P.emerald, P.darkText);
+  else txt(ctx, 'VOL', 297, 34, 'bold 7.5px ui-monospace, monospace', volFocus ? P.emerald : P.muted, 'center');
+
+  const fy = 46, fh = 146;
+  const outM = state.meters[4];
+  drawVerticalMeter(ctx, 248, fy, 13, fh, state.muted ? -80 : outM.l, state.muted ? -80 : outM.pl);
+  drawVerticalMeter(ctx, 264, fy, 13, fh, state.muted ? -80 : outM.r, state.muted ? -80 : outM.pr);
+  drawVerticalFader(ctx, 293, fy, 8, fh, state.muted ? 0 : dbNorm(state.masterVolDb), state.muted ? P.red : P.emerald, volFocus, volSelected);
+
+  txt(ctx, 'L', 254, 200, 'bold 7.5px ui-monospace, monospace', P.muted, 'center');
+  txt(ctx, 'R', 270, 200, 'bold 7.5px ui-monospace, monospace', P.muted, 'center');
+  txt(ctx, state.muted ? 'OFF' : `${Math.round(state.masterVolDb)}`, 297, 200, 'bold 7.5px ui-monospace, monospace', state.muted ? P.red : P.emerald, 'center');
+
+  const mBg  = state.muted ? P.red : P.track;
+  const mFg  = state.muted ? '#fff' : (muteFocus ? P.emerald : P.muted);
+  fillRR(ctx, 245, 211, 64, 18, 3, mBg, muteFocus ? P.emerald : (state.muted ? P.red : P.border), muteFocus ? 1.8 : 1);
+  txt(ctx, state.muted ? 'MUTED' : 'MUTE', 277, 220.5, 'bold 7.5px ui-monospace, monospace', mFg, 'center');
+
+  if (interactive) {
+    const vDrag = (_, ly) => {
+      const n = Math.max(0, Math.min(1, 1 - (ly - fy) / fh));
+      state.masterVolDb = Math.round((-80 + n * 80) * 2) / 2;
+      state.muted = state.masterVolDb <= -80;
+      state.focusIdx = 7; state.homeVolSelected = false;
+      syncUI();
+    };
+    addHit(canvas, { x: 282, y: fy - 6, w: 34, h: fh + 14 }, vDrag, vDrag);
+    addHit(canvas, { x: 244, y: 209, w: 66, h: 22 }, () => { state.muted = !state.muted; syncUI(); });
+  }
+}
+
+function drawInputs(ctx, canvas, interactive) {
+  drawSubHeader(ctx, canvas, 'Inputs / Mixer', state.inputBoxActive < 0 && state.focusIdx === 0);
+
+  state.inputs.forEach((inp, i) => {
+    const x = 8 + i * 77;
+    const m = state.meters[i];
+    const boxFoc   = state.inputBoxActive < 0 && state.focusIdx === i + 1;
+    const inBox    = state.inputBoxActive === i;
+    const volFoc   = inBox && state.inputSubFocus === 0;
+    const panFoc   = inBox && state.inputSubFocus === 1;
+    const muteFoc  = inBox && state.inputSubFocus === 2;
+    const doneFoc  = inBox && state.inputSubFocus === 3;
+    const volEdit  = inBox && state.inputEditTarget === 'vol';
+    const panEdit  = inBox && state.inputEditTarget === 'pan';
+
+    const thickOutline = boxFoc || doneFoc;
+    fillRR(ctx, x, 42, 72, 192, 6, P.card, (thickOutline || inBox) ? P.emerald : P.border, thickOutline ? 1.8 : 1);
+
+    // Keep identical font and position whether selected (emerald pill) or unselected
+    if (inBox) {
+      fillRR(ctx, x + 6, 44, 60, 16, 3, P.emerald);
+    }
+    txt(ctx, inp.name, x + 36, 52.5, 'bold 11px sans-serif', inBox ? P.darkText : (boxFoc ? P.emerald : (inp.muted ? P.muted : P.text)), 'center');
+
+    const bTxt = i === 1 ? (state.analogJack ? 'JACK IN' : 'OPEN') : inp.badge;
+    const bAct = i === 0 || (i === 1 && state.analogJack);
+    pill(ctx, x + 10, 61, 52, 11, bTxt, bAct ? P.cardHi : P.track, bAct ? P.emerald : P.muted, P.border, 'bold 6.5px ui-monospace, monospace');
+
+    drawVerticalFader(ctx, x + 15, 75, 8, 79, inp.muted ? 0 : dbNorm(inp.db), inp.muted ? P.red : P.emerald, volFoc, volEdit);
+    drawVerticalMeter(ctx, x + 39, 75, 11, 79, inp.muted ? -80 : m.l, inp.muted ? -80 : m.pl, P.track);
+    drawVerticalMeter(ctx, x + 53, 75, 11, 79, inp.muted ? -80 : m.r, inp.muted ? -80 : m.pr, P.track);
+
+    txt(ctx, inp.muted ? 'MUTED' : `${inp.db.toFixed(1)} dB`, x + 36, 163, 'bold 8px ui-monospace, monospace', volEdit ? P.emerald : (inp.muted ? P.red : P.text), 'center');
+    drawPanControl(ctx, x + 6, 172, 60, 24, inp.pan, panFoc, panEdit);
+
+    const mBg = inp.muted ? P.red : P.track;
+    const mFg = inp.muted ? '#fff' : (muteFoc ? P.emerald : P.muted);
+    fillRR(ctx, x + 7, 203, 58, 22, 3, mBg, muteFoc ? P.emerald : (inp.muted ? P.red : P.border), muteFoc ? 1.8 : 1);
+    txt(ctx, inp.muted ? 'MUTED' : 'MUTE', x + 36, 214.5, 'bold 7.5px ui-monospace, monospace', mFg, 'center');
+
+    if (interactive) {
+      addHit(canvas, { x, y: 42, w: 72, h: 26 }, () => {
+        state.focusIdx = i + 1;
+        state.inputBoxActive = (state.inputBoxActive === i) ? -1 : i;
+        state.inputSubFocus = 0; state.inputEditTarget = 'none'; syncUI();
+      });
+      const fDrag = (_, ly) => {
+        const nv = Math.max(0, Math.min(1, 1 - (ly - 75) / 79));
+        inp.db = Math.round((-80 + nv * 80) * 2) / 2;
+        inp.muted = inp.db <= -80;
+        state.focusIdx = i + 1; state.inputBoxActive = i; state.inputSubFocus = 0; state.inputEditTarget = 'none'; syncUI();
+      };
+      addHit(canvas, { x: x + 2, y: 71, w: 34, h: 87 }, fDrag, fDrag);
+      const pDrag = (lx) => {
+        const nv = Math.max(0, Math.min(1, (lx - (x + 8)) / 56));
+        let pan = Math.round((nv * 2 - 1) * 100);
+        if (pan > -8 && pan < 8) pan = 0;
+        inp.pan = pan;
+        state.focusIdx = i + 1; state.inputBoxActive = i; state.inputSubFocus = 1; state.inputEditTarget = 'none'; syncUI();
+      };
+      addHit(canvas, { x: x + 4, y: 170, w: 64, h: 28 }, pDrag, pDrag);
+      addHit(canvas, { x: x + 5, y: 202, w: 62, h: 26 }, () => {
+        inp.muted = !inp.muted; state.focusIdx = i + 1; state.inputBoxActive = i; state.inputSubFocus = 2; state.inputEditTarget = 'none'; syncUI();
+      });
+    }
+  });
+}
+
+function drawEqualizer(ctx, canvas, interactive) {
+  const fftFoc = !state.eqInBandBox && state.focusIdx === 1;
+  const bypFoc = !state.eqInBandBox && state.focusIdx === 2;
+  drawSubHeader(ctx, canvas, 'Parametric EQ', !state.eqInBandBox && state.focusIdx === 0);
+
+  // Curve Plot
+  fillRR(ctx, 8, 42, 304, 96, 6, P.card, P.border);
+  const gx = 14, gy = 48, gw = 292, gh = 82;
+  ctx.strokeStyle = P.track; ctx.lineWidth = 1;
+  for (let r = 1; r <= 3; r++) { ctx.beginPath(); ctx.moveTo(gx, gy + (gh * r) / 4); ctx.lineTo(gx + gw, gy + (gh * r) / 4); ctx.stroke(); }
+  for (let c = 1; c <= 4; c++) { ctx.beginPath(); ctx.moveTo(gx + (gw * c) / 5, gy); ctx.lineTo(gx + (gw * c) / 5, gy + gh); ctx.stroke(); }
+  if (state.eqFftOverlay) {
+    const bw = gw / 64;
+    for (let b = 0; b < 64; b++) {
+      const h = dbNorm(state.fft[b]) * gh * 0.88;
+      ctx.fillStyle = 'rgba(6,182,212,0.22)';
+      ctx.fillRect(gx + b * bw, gy + gh - h, Math.max(1.8, bw - 1), h);
+    }
+  }
+  drawEqCurvePath(ctx, gx, gy, gw, gh, true, false);
+  txt(ctx, '+18 dB', gx + 2, gy + 5, '7px ui-monospace, monospace', P.muted, 'left');
+  txt(ctx, '-18 dB', gx + 2, gy + gh - 3, '7px ui-monospace, monospace', P.muted, 'left');
+
+  // FFT ON/OFF & EQ ON/OFF buttons inside top-right of EQ preview box
+  fillRR(ctx, 200, 45, 52, 15, 3, P.bg, fftFoc ? P.emerald : P.border, fftFoc ? 1.8 : 1);
+  txt(ctx, state.eqFftOverlay ? 'FFT ON' : 'FFT OFF', 226, 53, 'bold 7.5px ui-monospace, monospace', state.eqFftOverlay ? P.blue : P.text, 'center');
+  fillRR(ctx, 256, 45, 52, 15, 3, P.bg, bypFoc ? P.emerald : P.border, bypFoc ? 1.8 : 1);
+  txt(ctx, state.eqOn ? 'EQ ON' : 'EQ OFF', 282, 53, 'bold 7.5px ui-monospace, monospace', state.eqOn ? P.orange : P.text, 'center');
+  if (interactive) {
+    addHit(canvas, { x: 199, y: 44, w: 54, h: 18 }, () => { state.eqFftOverlay = !state.eqFftOverlay; state.eqInBandBox = false; state.focusIdx = 1; syncUI(); });
+    addHit(canvas, { x: 255, y: 44, w: 54, h: 18 }, () => { state.eqOn = !state.eqOn; state.eqInBandBox = false; state.focusIdx = 2; syncUI(); });
+  }
+
+  const pre = maxEqBoost();
+  txt(ctx, `PRE-GAIN: -${pre.toFixed(1)} dB`, gx + gw, gy + gh - 3, 'bold 7.5px ui-monospace, monospace', pre > 0.1 ? P.amber : P.muted, 'right');
+
+  // 10-Band Strip: selected band stays solid emerald; no lingering outline when cursor is elsewhere
+  const bandExitOutline = state.eqInBandBox && state.eqSubFocus === 4;
+  EQ_BANDS.forEach((b, i) => {
+    const bx = 11 + i * 30;
+    const isEntered = state.eqInBandBox && i === state.eqBand;
+    const isOutline = !state.eqInBandBox && state.focusIdx === 3 + i;
+    const bg  = isEntered ? P.emerald : P.card;
+    const brd = (isEntered || isOutline) ? P.emerald : P.border;
+    fillRR(ctx, bx, 144, 28, 27, 4, bg, brd, isOutline ? 1.8 : 1);
+    txt(ctx, `${i + 1}`, bx + 14, 153, 'bold 9px ui-monospace, monospace', isEntered ? P.darkText : (isOutline ? P.emerald : P.text), 'center');
+    txt(ctx, b.f, bx + 14, 164, '6.5px ui-monospace, monospace', isEntered ? P.darkText : (isOutline ? P.text : P.muted), 'center');
+    if (interactive) addHit(canvas, { x: bx, y: 142, w: 30, h: 30 }, () => { state.eqBand = i; state.eqInBandBox = false; state.eqEditTarget = 'none'; state.focusIdx = 3 + i; syncUI(); });
+  });
+
+  // Band Params Box: keep emerald outline & solid BAND badge while selected
+  const b = EQ_BANDS[state.eqBand];
+  fillRR(ctx, 8, 177, 304, 57, 6, P.card, state.eqInBandBox ? P.emerald : P.border, bandExitOutline ? 1.8 : 1);
+
+  if (state.eqInBandBox) {
+    fillRR(ctx, 13, 180, 48, 17, 3, P.emerald);
+  }
+  txt(ctx, `BAND ${state.eqBand + 1}`, 37, 189, 'bold 8.5px ui-monospace, monospace', state.eqInBandBox ? P.darkText : P.text, 'center');
+  if (interactive) addHit(canvas, { x: 12, y: 179, w: 50, h: 19 }, () => { if (state.eqInBandBox) { state.eqInBandBox = false; state.eqEditTarget = 'none'; state.focusIdx = 3 + state.eqBand; syncUI(); } });
+
+  const typeFoc  = state.eqInBandBox && state.eqSubFocus === 0;
+  const typeEdit = state.eqInBandBox && state.eqEditTarget === 'type';
+  fillRR(ctx, 64, 180, 118, 17, 3, typeEdit ? P.emerald : P.track, (typeEdit || typeFoc) ? P.emerald : P.border, typeFoc ? 1.8 : 1);
+  txt(ctx, `TYPE: ${b.type}`, 123, 189, 'bold 7.5px ui-monospace, monospace', typeEdit ? P.darkText : (typeFoc ? P.emerald : P.text), 'center');
+  if (interactive) {
+    addHit(canvas, { x: 64, y: 179, w: 118, h: 19 }, () => {
+      const cur = EQ_FILTER_TYPES.indexOf(b.type);
+      b.type = EQ_FILTER_TYPES[(cur + 1) % EQ_FILTER_TYPES.length];
+      state.eqInBandBox = true; state.eqSubFocus = 0; state.eqEditTarget = 'none'; syncUI();
+    });
+  }
+
+  pill(ctx, 254, 181, 24, 16, '−', P.track, P.text, P.border);
+  pill(ctx, 282, 181, 24, 16, '+', P.track, P.text, P.border);
+  if (interactive) {
+    addHit(canvas, { x: 252, y: 179, w: 28, h: 20 }, () => { adjustActiveEqParam(-1, false); });
+    addHit(canvas, { x: 281, y: 179, w: 28, h: 20 }, () => { adjustActiveEqParam(1, false); });
+  }
+
+  const gainUsed = (b.type === 'Peak' || b.type === 'Low Shelf' || b.type === 'High Shelf');
+  const cols = [
+    { l: 'FREQ', v: b.hz >= 1000 ? `${(b.hz / 1000).toFixed(2)} kHz` : `${Math.round(b.hz)} Hz`, target: 'freq' },
+    { l: 'GAIN', v: gainUsed ? `${b.gain >= 0 ? '+' : ''}${b.gain.toFixed(1)} dB` : 'N/A', target: 'gain' },
+    { l: 'Q',    v: b.q.toFixed(2), target: 'q' },
+  ];
+  cols.forEach((c, idx) => {
+    const px = 14 + idx * 99;
+    const isFoc  = state.eqInBandBox && state.eqSubFocus === 1 + idx;
+    const isSel  = state.eqInBandBox && state.eqEditTarget === c.target;
+    const bg  = isSel ? P.emerald : P.track;
+    const brd = (isSel || isFoc) ? P.emerald : P.border;
+    const lc  = isSel ? P.darkText : (isFoc ? P.emerald : P.muted);
+    const vc  = isSel ? P.darkText : (idx === 1 && !gainUsed ? P.muted : P.text);
+    fillRR(ctx, px, 201, 93, 27, 4, bg, brd, (isFoc && !isSel) ? 1.8 : 1);
+    txt(ctx, c.l, px + 6, 209, '7px ui-monospace, monospace', lc, 'left');
+    txt(ctx, c.v, px + 87, 220, 'bold 9.5px ui-monospace, monospace', vc, 'right');
+    if (interactive) {
+      addHit(canvas, { x: px, y: 201, w: 93, h: 27 }, () => {
+        state.eqActiveParam = idx; state.eqInBandBox = true; state.eqSubFocus = 1 + idx; state.eqEditTarget = c.target; syncUI();
+      });
+    }
+  });
+}
+
+function drawSpectrum(ctx, canvas, interactive) {
+  drawSubHeader(ctx, canvas, 'Spectrum (FFT)', state.focusIdx === 0);
+
+  const srcs = ['BT', 'ANA', 'USB', 'SPD', 'OUT'];
+  srcs.forEach((s, i) => {
+    const sx = 8 + i * 61;
+    const sel = i === state.fftSource;
+    const foc = state.focusIdx === i + 1;
+    const bg  = sel ? P.emerald : P.card;
+    const fg  = sel ? P.darkText : (foc ? P.emerald : P.text);
+    const brd = (sel && foc) ? '#fff' : ((sel || foc) ? P.emerald : P.border);
+    fillRR(ctx, sx, 42, 57, 22, 4, bg, brd, (foc && !sel) ? 1.8 : 1);
+    txt(ctx, s, sx + 28.5, 53.5, 'bold 9.5px ui-monospace, monospace', fg, 'center');
+    if (interactive) addHit(canvas, { x: sx, y: 41, w: 58, h: 24 }, () => { state.fftSource = i; state.focusIdx = i + 1; syncUI(); });
+  });
+
+  fillRR(ctx, 8, 70, 304, 164, 6, P.card, P.border);
+  const gx = 14, gy = 76, gw = 292, gh = 140;
+  const fTicks = [
+    { hz: 20,    l: '20'  },
+    { hz: 50,    l: '50'  },
+    { hz: 100,   l: '100' },
+    { hz: 200,   l: '200' },
+    { hz: 500,   l: '500' },
+    { hz: 1000,  l: '1k'  },
+    { hz: 2000,  l: '2k'  },
+    { hz: 5000,  l: '5k'  },
+    { hz: 10000, l: '10k' },
+    { hz: 20000, l: '20k' },
+  ];
+  ctx.strokeStyle = P.track; ctx.lineWidth = 1;
+  for (let r = 1; r <= 4; r++) { ctx.beginPath(); ctx.moveTo(gx, gy + (gh * r) / 5); ctx.lineTo(gx + gw, gy + (gh * r) / 5); ctx.stroke(); }
+  for (let i = 1; i <= 8; i++) {
+    const tx = gx + (Math.log10(fTicks[i].hz / 20) / 3) * gw;
+    ctx.beginPath(); ctx.moveTo(tx, gy); ctx.lineTo(tx, gy + gh); ctx.stroke();
+  }
+  const bw = gw / 64;
+  for (let b = 0; b < 64; b++) {
+    const h = dbNorm(state.fft[b]) * gh;
+    ctx.fillStyle = P.fftBar; ctx.fillRect(gx + b * bw, gy + gh - h, Math.max(2.2, bw - 1), h);
+    const ph = dbNorm(state.fftPeak[b]) * gh;
+    ctx.fillStyle = P.text; ctx.fillRect(gx + b * bw, gy + gh - ph - 1.5, Math.max(2.2, bw - 1), 1.5);
+  }
+  fTicks.forEach((tk, i) => {
+    let tx = gx + (Math.log10(tk.hz / 20) / 3) * gw;
+    if (i === 8) tx -= 1;
+    if (i === 9) tx = 308;
+    txt(ctx, tk.l, tx, 225, '7.5px ui-monospace, monospace', P.muted, i === 0 ? 'left' : (i === 9 ? 'right' : 'center'));
+  });
+}
+
+function drawMeters(ctx, canvas) {
+  drawSubHeader(ctx, canvas, 'Level Meters', state.focusIdx === 0);
+  const my = 58, mh = 136;
+  [{ db: 0, l: '0' }, { db: -6, l: '-6' }, { db: -12, l: '-12' }, { db: -24, l: '-24' }, { db: -40, l: '-40' }, { db: -60, l: '-60' }, { db: -80, l: '-80' }]
+    .forEach((tk) => {
+      const y = my + (1 - dbNorm(tk.db)) * mh;
+      txt(ctx, tk.l, 25, y, '7px ui-monospace, monospace', tk.db === 0 ? P.red : P.muted, 'right');
+    });
+
+  // Subtle divider separating Inputs (BT/ANA/USB/SPD) from Output (OUT)
+  ctx.fillStyle = P.border;
+  ctx.fillRect(253, 46, 1, 184);
+
+  ['BT', 'ANA', 'USB', 'SPD', 'OUT'].forEach((nm, i) => {
+    const isOut = i === 4;
+    const x = isOut ? 260 : 29 + i * 55;
+    const w = isOut ? 54  : 52;
+    const mL = isOut ? 9 : 8, mR = isOut ? 29 : 28;
+    const m = state.meters[i];
+    fillRR(ctx, x, 42, w, 192, 6, P.card, P.border);
+    txt(ctx, nm, x + w / 2, 50, 'bold 9px ui-monospace, monospace', P.text, 'center');
+    drawVerticalMeter(ctx, x + mL, my, 16, mh, m.l, m.pl);
+    drawVerticalMeter(ctx, x + mR, my, 16, mh, m.r, m.pr);
+    txt(ctx, 'L', x + mL + 8, 203, '7.5px ui-monospace, monospace', P.muted, 'center');
+    txt(ctx, 'R', x + mR + 8, 203, '7.5px ui-monospace, monospace', P.muted, 'center');
+    const pk = Math.round(Math.max(m.pl, m.pr));
+    txt(ctx, pk <= -79 ? '-∞' : `${pk}dB`, x + w / 2, 221, 'bold 8px ui-monospace, monospace', pk > -6 ? P.red : P.text, 'center');
+  });
+}
+
+function drawSystem(ctx, canvas, interactive) {
+  drawSubHeader(ctx, canvas, 'System / Status', state.focusIdx === 0);
+
+  const c0 = histCpu0[HIST_LEN - 1], c1 = histCpu1[HIST_LEN - 1], sr = histSram[HIST_LEN - 1], ps = histPsram[HIST_LEN - 1];
+  fillRR(ctx, 8, 42, 149, 104, 6, P.card, P.border);
+  txt(ctx, `CPU0:${Math.round(c0)}%`, 14, 51, 'bold 7.5px ui-monospace, monospace', P.cyan, 'left');
+  txt(ctx, `CPU1:${Math.round(c1)}%`, 151, 51, 'bold 7.5px ui-monospace, monospace', P.emerald, 'right');
+  drawSparkline(ctx, 14, 59, 137, 81, [
+    { data: histCpu1, color: P.emerald, fill: P.emeraldDim },
+    { data: histCpu0, color: P.cyan,    fill: null },
+  ]);
+
+  // Shared INT SRAM + EXT PSRAM graph
+  fillRR(ctx, 163, 42, 149, 104, 6, P.card, P.border);
+  txt(ctx, `INT SRAM:${Math.round(sr)}%`, 167, 51, 'bold 6.5px ui-monospace, monospace', P.amber, 'left');
+  txt(ctx, `EXT PSRAM:${Math.round(ps)}%`, 308, 51, 'bold 6.5px ui-monospace, monospace', P.cyan, 'right');
+  drawSparkline(ctx, 169, 59, 137, 81, [
+    { data: histSram,  color: P.amber, fill: P.amberDim },
+    { data: histPsram, color: P.cyan,  fill: null },
+  ]);
+
+  // LCD Backlight Card (emerald outline when focused; solid emerald fill when selected/editing)
+  const blFoc = state.focusIdx === 1;
+  const blBg  = state.editingBacklight ? P.emerald : P.card;
+  const blFg  = state.editingBacklight ? P.darkText : (blFoc ? P.emerald : P.text);
+  fillRR(ctx, 8, 152, 304, 38, 6, blBg, state.editingBacklight ? null : (blFoc ? P.emerald : P.border), blFoc ? 1.8 : 1);
+  txt(ctx, state.editingBacklight ? 'LCD BACKLIGHT (TURN TO ADJUST)' : 'LCD BACKLIGHT (32 kHz PWM)', 16, 162, 'bold 7.5px ui-monospace, monospace', blFg, 'left');
+  txt(ctx, `${state.backlight}%`, 304, 162, 'bold 9px ui-monospace, monospace', state.editingBacklight ? P.darkText : P.emerald, 'right');
+  drawHSlider(ctx, 16, 174, 288, 9, state.backlight / 100, state.editingBacklight ? P.text : P.emerald, blFoc, state.editingBacklight);
+  if (interactive) {
+    const blDrag = (lx) => {
+      state.backlight = Math.round(Math.max(0.05, Math.min(1, (lx - 16) / 288)) * 100);
+      state.focusIdx = 1; state.editingBacklight = false; syncUI();
+    };
+    addHit(canvas, { x: 12, y: 166, w: 296, h: 22 }, blDrag, blDrag);
+  }
+
+  // AMP RESET button (emerald outline when focused; bright green flash briefly on press!)
+  const rstFoc   = state.focusIdx === 2;
+  const rstFlash = performance.now() < state.ampResetFlashUntil;
+  const rstBg    = rstFlash ? P.greenFlash : P.card;
+  const rstFg    = rstFlash ? P.darkText : (rstFoc ? P.emerald : P.text);
+  const rstSub   = rstFlash ? P.darkText : P.muted;
+  fillRR(ctx, 8, 196, 149, 38, 6, rstBg, rstFlash ? null : (rstFoc ? P.emerald : (state.ampFault ? P.red : P.border)), rstFoc ? 1.8 : 1);
+  txt(ctx, rstFlash ? 'RESET SENT' : 'AMP RESET', 82, 210, 'bold 9.5px ui-monospace, monospace', rstFg, 'center');
+  txt(ctx, rstFlash ? 'Amp reset triggered' : 'Pulse RESETn 250ms', 82, 224, '7px ui-monospace, monospace', rstSub, 'center');
+  if (interactive) {
+    addHit(canvas, { x: 8, y: 196, w: 149, h: 38 }, () => { triggerAmpReset(); });
+  }
+
+  // Wi-Fi IP Address & Uptime box (moved from header; PSRAM now shared with SRAM graph)
+  fillRR(ctx, 163, 196, 149, 38, 6, P.card, P.border);
+  txt(ctx, state.wifiConnected ? 'IP: 192.168.1.42' : 'WiFi: Disconnected',
+      237, 210, 'bold 8px ui-monospace, monospace', state.wifiConnected ? P.cyan : P.muted, 'center');
+  txt(ctx, state.wifiConnected ? 'Up 04:12 • WiFi Connected' : 'Up 04:12 • Offline',
+      237, 224, '7px ui-monospace, monospace', P.muted, 'center');
+}
+
+function triggerAmpReset() {
+  state.ampResetFlashUntil = performance.now() + 900;
+  state.ampFault = false; state.ampClip = false;
+  state.focusIdx = 2; state.editingBacklight = false;
+  syncUI();
+}
+
+function goHome() { goTo('home'); }
+function goTo(id) {
+  state.screen = id;
+  state.focusIdx = (id === 'home') ? 7 : 0; // Home starts with cursor on Volume slider (unselected)
+  state.homeVolSelected = false;
+  state.inputBoxActive = -1; state.inputSubFocus = 0; state.inputEditTarget = 'none';
+  state.eqInBandBox = false; state.eqSubFocus = 0; state.eqEditTarget = 'none';
+  state.editingBacklight = false;
+  syncUI();
+}
+
+function renderScreen(canvas, screenId, interactive) {
+  const ctx = canvas.getContext('2d');
+  const scale = canvas.width / 320;
+  if (interactive) hitMaps.set(canvas, []);
+  ctx.save();
+  ctx.scale(scale, scale);
+  ctx.fillStyle = P.bg;
+  ctx.fillRect(0, 0, 320, 240);
+
+  if (screenId === 'home')     drawHome(ctx, canvas, interactive);
+  if (screenId === 'inputs')   drawInputs(ctx, canvas, interactive);
+  if (screenId === 'eq')       drawEqualizer(ctx, canvas, interactive);
+  if (screenId === 'spectrum') drawSpectrum(ctx, canvas, interactive);
+  if (screenId === 'meters')   drawMeters(ctx, canvas);
+  if (screenId === 'system')   drawSystem(ctx, canvas, interactive);
+  ctx.restore();
+}
+
+// ============================================================================
+// Encoder & Pointer Interaction
+// ============================================================================
+const mainCanvas = document.getElementById('lcd');
+let activeDrag = null;
+function toLogical(e) {
+  const r = mainCanvas.getBoundingClientRect();
+  return { x: ((e.clientX - r.left) / r.width) * 320, y: ((e.clientY - r.top) / r.height) * 240 };
+}
+mainCanvas.addEventListener('pointerdown', (e) => {
+  const pt = toLogical(e);
+  const hits = hitMaps.get(mainCanvas) || [];
+  for (let i = hits.length - 1; i >= 0; i--) {
+    const h = hits[i];
+    if (pt.x >= h.x && pt.x <= h.x + h.w && pt.y >= h.y && pt.y <= h.y + h.h) {
+      if (h.action) h.action(pt.x, pt.y);
+      if (h.onDrag) { activeDrag = h.onDrag; mainCanvas.setPointerCapture(e.pointerId); }
+      return;
+    }
+  }
+});
+mainCanvas.addEventListener('pointermove', (e) => { if (activeDrag) { const pt = toLogical(e); activeDrag(pt.x, pt.y); } });
+mainCanvas.addEventListener('pointerup', () => { activeDrag = null; });
+mainCanvas.addEventListener('pointercancel', () => { activeDrag = null; });
+
+function focusCount(s) {
+  if (s === 'home') return 8;
+  if (s === 'inputs') return 5;
+  if (s === 'eq') return 13;
+  if (s === 'spectrum') return 6;
+  if (s === 'system') return 3;
+  return 1;
+}
+
+function onEncoderTurn(delta) {
+  state.knobAngle += delta * 22;
+  document.getElementById('knobIndicator').style.transform = `rotate(${state.knobAngle}deg)`;
+
+  if (state.screen === 'system' && state.editingBacklight) {
+    state.backlight = Math.max(5, Math.min(100, state.backlight + delta * 5));
+    syncUI(); return;
+  }
+  if (state.screen === 'inputs' && state.inputBoxActive >= 0 && state.inputEditTarget !== 'none') {
+    const inp = state.inputs[state.inputBoxActive];
+    if (state.inputEditTarget === 'vol') {
+      inp.db = Math.max(-80, Math.min(0, inp.db + delta));
+      inp.muted = inp.db <= -80;
+    } else if (state.inputEditTarget === 'pan') {
+      inp.pan = Math.max(-100, Math.min(100, inp.pan + delta * 5));
+    }
+    syncUI(); return;
+  }
+  if (state.screen === 'eq' && state.eqInBandBox && state.eqEditTarget !== 'none') {
+    if (state.eqEditTarget === 'type') {
+      const b = EQ_BANDS[state.eqBand];
+      b.type = EQ_FILTER_TYPES[(EQ_FILTER_TYPES.indexOf(b.type) + delta + EQ_FILTER_TYPES.length) % EQ_FILTER_TYPES.length];
+    } else if (state.eqEditTarget === 'freq') { state.eqActiveParam = 0; adjustActiveEqParam(delta, true); }
+    else if (state.eqEditTarget === 'gain') { state.eqActiveParam = 1; adjustActiveEqParam(delta, true); }
+    else if (state.eqEditTarget === 'q')    { state.eqActiveParam = 2; adjustActiveEqParam(delta, true); }
+    syncUI(); return;
+  }
+
+  // Level 2 sub-nav inside Mixer channel box
+  if (state.screen === 'inputs' && state.inputBoxActive >= 0) {
+    state.inputSubFocus = (state.inputSubFocus + delta + 4) % 4;
+    syncUI(); return;
+  }
+  // Level 2 sub-nav inside EQ band box
+  if (state.screen === 'eq' && state.eqInBandBox) {
+    state.eqSubFocus = (state.eqSubFocus + delta + 5) % 5;
+    if (state.eqSubFocus === 1) state.eqActiveParam = 0;
+    else if (state.eqSubFocus === 2) state.eqActiveParam = 1;
+    else if (state.eqSubFocus === 3) state.eqActiveParam = 2;
+    syncUI(); return;
+  }
+
+  if (state.screen === 'home' && state.homeVolSelected) {
+    state.masterVolDb = Math.max(-80, Math.min(0, state.masterVolDb + delta));
+    state.muted = state.masterVolDb <= -80;
+    syncUI(); return;
+  }
+
+  const count = focusCount(state.screen);
+  state.focusIdx = (state.focusIdx + delta + count) % count;
+  if (state.screen === 'eq' && state.focusIdx >= 3) state.eqBand = state.focusIdx - 3;
+  syncUI();
+}
+
+function onEncoderPress() {
+  if (state.screen === 'home' && state.homeVolSelected) { state.homeVolSelected = false; state.focusIdx = 7; syncUI(); return; }
+  if (state.screen === 'system' && state.editingBacklight) { state.editingBacklight = false; syncUI(); return; }
+  if (state.screen === 'inputs' && state.inputBoxActive >= 0 && state.inputEditTarget !== 'none') {
+    state.inputEditTarget = 'none'; syncUI(); return;
+  }
+  if (state.screen === 'eq' && state.eqInBandBox && state.eqEditTarget !== 'none') {
+    state.eqEditTarget = 'none'; syncUI(); return;
+  }
+
+  // Level 2 Mixer
+  if (state.screen === 'inputs' && state.inputBoxActive >= 0) {
+    const ch = state.inputBoxActive;
+    if (state.inputSubFocus === 0) state.inputEditTarget = 'vol';
+    else if (state.inputSubFocus === 1) state.inputEditTarget = 'pan';
+    else if (state.inputSubFocus === 2) state.inputs[ch].muted = !state.inputs[ch].muted;
+    else { state.inputBoxActive = -1; state.inputSubFocus = 0; }
+    syncUI(); return;
+  }
+  // Level 2 EQ
+  if (state.screen === 'eq' && state.eqInBandBox) {
+    if (state.eqSubFocus === 0) state.eqEditTarget = 'type';
+    else if (state.eqSubFocus === 1) { state.eqActiveParam = 0; state.eqEditTarget = 'freq'; }
+    else if (state.eqSubFocus === 2) { state.eqActiveParam = 1; state.eqEditTarget = 'gain'; }
+    else if (state.eqSubFocus === 3) { state.eqActiveParam = 2; state.eqEditTarget = 'q'; }
+    else { state.eqInBandBox = false; state.eqSubFocus = 0; }
+    syncUI(); return;
+  }
+
+  if (state.screen === 'home') {
+    if (state.focusIdx < 5) goTo(['inputs', 'eq', 'spectrum', 'meters', 'system'][state.focusIdx]);
+    else if (state.focusIdx === 5) state.homeEqOverlay = !state.homeEqOverlay;
+    else if (state.focusIdx === 6) state.muted = !state.muted;
+    else state.homeVolSelected = true;
+  } else if (state.screen === 'inputs') {
+    if (state.focusIdx === 0) goHome();
+    else { state.inputBoxActive = state.focusIdx - 1; state.inputSubFocus = 0; }
+  } else if (state.screen === 'eq') {
+    if (state.focusIdx === 0) goHome();
+    else if (state.focusIdx === 1) state.eqFftOverlay = !state.eqFftOverlay;
+    else if (state.focusIdx === 2) state.eqOn = !state.eqOn;
+    else { state.eqBand = state.focusIdx - 3; state.eqInBandBox = true; state.eqSubFocus = 0; }
+  } else if (state.screen === 'spectrum') {
+    if (state.focusIdx === 0) goHome(); else state.fftSource = state.focusIdx - 1;
+  } else if (state.screen === 'system') {
+    if (state.focusIdx === 0) goHome();
+    else if (state.focusIdx === 1) state.editingBacklight = true;
+    else if (state.focusIdx === 2) triggerAmpReset();
+  } else {
+    goHome();
+  }
+  syncUI();
+}
+
+const thumbCanvases = {};
+function buildChrome() {
+  const sWrap = document.getElementById('screenTabs');
+  const strip = document.getElementById('filmstrip');
+  SCREENS.forEach((sc) => {
+    const b = document.createElement('button');
+    b.dataset.screen = sc.id;
+    b.className = 'px-2.5 py-1 rounded-md border text-xs font-medium transition-colors';
+    b.textContent = sc.label;
+    b.addEventListener('click', () => goTo(sc.id));
+    sWrap.appendChild(b);
+
+    const card = document.createElement('button');
+    card.dataset.thumb = sc.id;
+    card.className = 'text-left rounded-lg border border-[var(--border)] bg-[var(--background)] p-1.5 space-y-1.5 hover:opacity-95 transition';
+    card.innerHTML = `<canvas width="320" height="240" class="w-full h-auto rounded block"></canvas><div class="text-[11px] font-medium text-center truncate">${sc.label}</div>`;
+    thumbCanvases[sc.id] = card.querySelector('canvas');
+    card.addEventListener('click', () => goTo(sc.id));
+    strip.appendChild(card);
+  });
+}
+
+function syncUI() {
+  const activeCls = 'bg-[var(--primary)] text-[var(--primary-foreground)] border-transparent';
+  const idleCls   = 'bg-transparent text-[var(--muted-foreground)] border-[var(--border)] hover:text-[var(--foreground)]';
+
+  document.querySelectorAll('#screenTabs button').forEach((b) => {
+    b.className = 'px-2.5 py-1 rounded-md border text-xs font-medium transition-colors ' + (b.dataset.screen === state.screen ? activeCls : idleCls);
+  });
+  document.querySelectorAll('#filmstrip button').forEach((b) => {
+    b.className = 'text-left rounded-lg border p-1.5 space-y-1.5 transition ' +
+      (b.dataset.thumb === state.screen ? 'border-[var(--primary)] bg-[var(--card)]' : 'border-[var(--border)] bg-[var(--background)] opacity-80 hover:opacity-100');
+  });
+
+  const sc = SCREENS.find((s) => s.id === state.screen);
+  document.getElementById('screenHeadline').textContent = sc.label;
+  document.getElementById('noteDesc').textContent = sc.desc;
+  document.getElementById('noteBullets').innerHTML = sc.bullets.map((x) => `<li>${x}</li>`).join('');
+
+  const mBtn = document.getElementById('btnMute');
+  mBtn.textContent = state.muted ? 'Muted: ON' : 'Mute';
+  mBtn.className = 'px-2.5 py-1 rounded-md border font-medium ' + (state.muted ? 'border-[var(--error)] bg-[var(--error)] text-white' : idleCls);
+
+  const fBtn = document.getElementById('btnFault');
+  fBtn.textContent = state.ampFault ? 'FAULT Active' : 'Amp Fault';
+  fBtn.className = 'px-2.5 py-1 rounded-md border font-medium ' + (state.ampFault ? 'border-[var(--error)] bg-[var(--error)] text-white' : idleCls);
+
+  const cBtn = document.getElementById('btnClip');
+  cBtn.textContent = state.ampClip ? 'CL/OTW Active' : 'Clip/OTW';
+  cBtn.className = 'px-2.5 py-1 rounded-md border font-medium ' + (state.ampClip ? 'border-[var(--warning)] bg-[var(--warning)] text-black' : idleCls);
+
+  const dBtn = document.getElementById('btnCodecErr');
+  dBtn.textContent = state.codecErr ? 'DAC ERR Active' : 'Codec Err';
+  dBtn.className = 'px-2.5 py-1 rounded-md border font-medium ' + (state.codecErr ? 'border-[var(--error)] bg-[var(--error)] text-white' : idleCls);
+
+  const wBtn = document.getElementById('btnWifi');
+  wBtn.textContent = state.wifiConnected ? 'WiFi: ON' : 'WiFi: OFF';
+  wBtn.className = 'px-2.5 py-1 rounded-md border font-medium ' + (state.wifiConnected ? 'border-emerald-500 bg-emerald-500 text-black' : idleCls);
+
+  let modeLabel = '', hintHtml = '';
+  if (state.screen === 'home') {
+    modeLabel = state.homeVolSelected ? 'HOME: VOLUME SELECTED' : `HOME FOCUS (${state.focusIdx}/7)`;
+    hintHtml  = state.homeVolSelected ? 'Turn: Master Volume<br/>Press: Deselect Volume' : 'Turn: Move Outline Cursor<br/>Press: Select / Open';
+  } else if (state.screen === 'inputs') {
+    if (state.inputEditTarget !== 'none') {
+      modeLabel = `MIXER EDIT: ${state.inputs[state.inputBoxActive].name} ${state.inputEditTarget.toUpperCase()}`;
+      hintHtml  = `Turn: Adjust ${state.inputEditTarget.toUpperCase()}<br/>Press: Deselect`;
+    } else if (state.inputBoxActive >= 0) {
+      modeLabel = `MIXER L2: ${state.inputs[state.inputBoxActive].name} (${['VOL','PAN','MUTE','EXIT'][state.inputSubFocus]})`;
+      hintHtml  = 'Turn: VOL / PAN / MUTE / Box<br/>Press: Select / Exit Box';
+    } else {
+      modeLabel = 'MIXER L1: SELECT BOX';
+      hintHtml  = 'Turn: Back / BT / ANA / USB / SPD<br/>Press: Enter Channel Box';
+    }
+  } else if (state.screen === 'eq') {
+    if (state.eqEditTarget !== 'none') {
+      modeLabel = `EQ EDIT: BAND ${state.eqBand + 1} ${state.eqEditTarget.toUpperCase()}`;
+      hintHtml  = `Turn: Adjust ${state.eqEditTarget.toUpperCase()}<br/>Press: Deselect`;
+    } else if (state.eqInBandBox) {
+      modeLabel = `EQ L2: BAND ${state.eqBand + 1} (${['TYPE','FREQ','GAIN','Q','EXIT'][state.eqSubFocus]})`;
+      hintHtml  = 'Turn: TYPE / FREQ / GAIN / Q / Band<br/>Press: Select / Exit Band';
+    } else {
+      modeLabel = 'EQ L1: SELECT BAND';
+      hintHtml  = 'Turn: Back / FFT / EQ / Band 1..10<br/>Press: Enter Band Box';
+    }
+  } else if (state.screen === 'spectrum') {
+    modeLabel = 'FFT: TAP SELECT';
+    hintHtml  = 'Turn: Focus Tap<br/>Press: Select / Back';
+  } else if (state.screen === 'system') {
+    modeLabel = state.editingBacklight ? 'SYS EDIT: BACKLIGHT' : 'SYS: FOCUS';
+    hintHtml  = state.editingBacklight ? 'Turn: Brightness<br/>Press: Done' : 'Turn: Back / BL / Reset<br/>Press: Edit / Trigger';
+  } else {
+    modeLabel = 'METERS';
+    hintHtml  = 'Press: Back Home';
+  }
+  document.getElementById('encStateBadge').textContent = modeLabel;
+  document.getElementById('encHint').innerHTML = hintHtml;
+}
+
+buildChrome();
+document.getElementById('btnMute').addEventListener('click', () => { state.muted = !state.muted; syncUI(); });
+document.getElementById('btnFault').addEventListener('click', () => { state.ampFault = !state.ampFault; syncUI(); });
+document.getElementById('btnClip').addEventListener('click', () => { state.ampClip = !state.ampClip; syncUI(); });
+document.getElementById('btnCodecErr').addEventListener('click', () => { state.codecErr = !state.codecErr; syncUI(); });
+document.getElementById('btnWifi').addEventListener('click', () => { state.wifiConnected = !state.wifiConnected; syncUI(); });
+document.getElementById('btnAudio').addEventListener('click', (e) => { state.audioSim = !state.audioSim; e.target.textContent = `Audio Sim: ${state.audioSim ? 'ON' : 'PAUSED'}`; });
+document.getElementById('encMinus').addEventListener('click', () => onEncoderTurn(-1));
+document.getElementById('encPlus').addEventListener('click', () => onEncoderTurn(1));
+document.getElementById('knobPressBtn').addEventListener('click', (e) => { e.stopPropagation(); onEncoderPress(); });
+document.getElementById('knobDial').addEventListener('wheel', (e) => { e.preventDefault(); onEncoderTurn(e.deltaY < 0 ? 1 : -1); }, { passive: false });
+
+syncUI();
+let lastTs = performance.now();
+function tick(ts) {
+  const dt = Math.min(0.05, (ts - lastTs) / 1000);
+  lastTs = ts;
+  stepSim(dt);
+  renderScreen(mainCanvas, state.screen, true);
+  SCREENS.forEach((sc) => renderScreen(thumbCanvases[sc.id], sc.id, false));
+  requestAnimationFrame(tick);
+}
+requestAnimationFrame(tick);
+</script>
+</body>
+</html>

@@ -9,7 +9,8 @@ See [`README.md`](README.md) for the complete architecture, subsystem specificat
 * **Do NOT edit `platformio.ini`** unless explicit permission is given.
 * **Do NOT edit pinouts or hardware configurations** in `README.md` (pin tables, codec straps, pull resistor specs).
 * **Always keep `README.md` and `AGENTS.md` in sync** whenever architecture, module structure, features, software contracts, or tooling change.
-* **Core / IDF version:** This workspace builds on `framework-arduinoespressif32 4.x` (ESP-IDF `6.x`). Always use Arduino-ESP32 3.x/4.x APIs (e.g., `ledcAttach()`, not removed 2.x `ledcSetup()` / `ledcAttachPin()`).
+* **Prompt before making UI changes & keep `tools/display_ui_preview.html` in sync:** Always ask the user for confirmation before modifying the LCD UI (`src/host/ui/`), unless the user explicitly requested that specific UI change. Whenever any LCD UI layout, visual styling, touch hit area, or rotary-encoder navigation changes, always update [`tools/display_ui_preview.html`](tools/display_ui_preview.html) to stay in sync with the firmware.
+* **Core / IDF version:** This workspace builds on `framework-arduinoespressif32 4.x` (ESP-IDF `6.x`). Always use Arduino-ESP32 3.x/4.x APIs (e.g., `ledcAttach()`, not removed 2.x `ledcSetup()` / `ledcAttachPin()`). On `esp32-bt`, keep `#include "esp32-hal-alloc-bt-classic-mem.h"` so `initArduino()` does not release Classic BT controller memory before `A2DPStream::begin()` runs.
 * **PSRAM vs. internal SRAM allocation:** With 8 MB Octal PSRAM enabled, large non-real-time UI buffers (such as a full-screen 320x240 RGB565 `TFT_eSprite` at 153.6 KB via `setAttribute(PSRAM_ENABLE, true)`) can live in PSRAM, while Core 1 real-time audio buffers, DMA descriptors, and hot DSP state must remain in internal SRAM.
 * **Real-time audio loop safety:** Never perform dynamic heap allocations (`malloc`/`new`/`String`), blocking I/O (I2C/SPI/NVS/Wi-Fi), or heavy locks inside the real-time audio loop on Core 1.
 
@@ -78,7 +79,7 @@ All three control signals are **open-drain with external pull-ups on the preamp 
 ### Bridge Caveats
 
 1. **DTR must be asserted (`DTR=True`)** on `COM5`, `COM6`, and `COM7`. The Pico TinyUSB CDC bridge discards UART RX bytes while `DTR=False`.
-2. **Manual bootloader & post-flash reset:** `COM6` and `COM7` carry TX/RX only (no DTR/RTS auto-reset circuit). `esptool`'s default DTR/RTS reset sequences are harmless no-ops—you must enter download mode via `COM5` **before** running `pio run -t upload`, and reset the board via `COM5` **after** upload completes to boot the new firmware.
+2. **Manual bootloader & post-flash reset (`esptool.cfg`):** `COM6` and `COM7` carry TX/RX only (no DTR/RTS auto-reset circuit). Because `esptool`'s default reset sequence de-asserts `DTR` (which would cause the Pico CDC bridge to drop RX bytes), the repo-root [`esptool.cfg`](esptool.cfg) sets `custom_reset_sequence = D1|W0.05` so `DTR` stays asserted during uploads (`tools/pico_debug.py` also sets `ESPTOOL_CFGFILE`). You still must enter download mode via `COM5` **before** running `pio run -t upload`, and reset the board via `COM5` **after** upload completes to boot the new firmware.
 3. **Shared reset (`CH0`):** Resetting either ESP32 resets **both** chips. The other chip boots normally from SPI flash as long as its `BOOTMODE` channel is released (`mode <ch> in`).
 4. **Capture early boot logs:** Open `COM6` and/or `COM7` (with `DTR=True`) **before** releasing `CH0` so initial ROM and `setup()` logs are not missed.
 
