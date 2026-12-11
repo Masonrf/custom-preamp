@@ -285,35 +285,40 @@ User settings are stored in ESP32 NVS (`Preferences`) from **Core 0** with write
 
 * **Network & Identity:** Saved Wi-Fi SSID and password, device name/hostname (default `mason-preamp`).
 * **Output Controls:** Master volume (always boot at the saved level), master mute state, stereo pan/balance.
-* **Input Mixer:** Per-input volume and mute state for Bluetooth, Analog, USB, and SPDIF.
+* **Input Mixer:** Per-input volume, pan, and mute state for Bluetooth, Analog, USB, and SPDIF.
 * **Parametric EQ:** Global EQ bypass flag, plus per-band enabled/bypass, filter type, frequency, gain, and Q for all 10 bands.
 * **Monitoring Preferences:** Selected FFT source and EQ curve FFT overlay toggle.
 * **Display:** LCD backlight brightness level.
 
 ### UI Tree
 
-Each screen has a back button. Turning the encoder is used to navigate within a page. The button is used to select menu objects
+Emerald/cyan dark pro-audio theme rendered on a full-screen 320x240 PSRAM sprite (`TFT_eSPI`), navigated via capacitive touch or rotary encoder + push switch (see [`tools/display_ui_preview.html`](tools/display_ui_preview.html) for an interactive simulator). Turning the encoder moves an **emerald outline** cursor across unselected controls; pressing selects/edits the control (filling it **solid emerald**).
 
-* Home (default dashboard; turning encoder adjusts master volume directly when no menu item is focused)
-  * Master volume readout/bar and mute state
-  * Output L/R peak-hold level meters
-  * Status strip: Wi-Fi status (SSID/IP or AP mode), Amp `FAULT` / `CLIP-OTW` badges, Codec error badge
-  * Subpages:
-    * Inputs / Mixer
-      * Per-input volume sliders, mute toggles, and level meters (Bluetooth, Analog with jack-detect badge, USB, SPDIF)
-    * Equalizer
-      * 10-band curve graph with optional FFT overlay
-      * Band selector (1–10), filter type, frequency, gain, Q, and EQ bypass toggle
-    * Spectrum (FFT)
-      * Live `AudioRealFFT` view with input/output source selector
-    * Meters
-      * Peak-hold level meters for all input channels and L/R outputs
-    * System / Status
-      * Amp `FAULTn` / `CLIP/OTWn` indicators and `RESETn` trigger button
-      * Codec error latch status and analog jack-detect status
-      * Wi-Fi info and AP configuration reset
-      * CPU and memory usage monitor
-      * LCD backlight brightness control
+* **Top Status Strip (shared across all screens, full 320 px width):**
+  * Device name (`mason-preamp`) on the left
+  * Hardware status badges on the right: `AMP FAULT` (solid red `AMP FAULT!` when active; bright green `AMP RST` during reset), `AMP CLIP/OTW` (solid amber `AMP CLIP/OTW!` when active), and `CODEC ERR` (solid red `CODEC ERR!` when active)
+* **Home (default dashboard):**
+  * Left 50 px navigation sidebar (Home only): 5 tiles (`MIX`, `EQ`, `FFT`, `MTR`, `SYS`)
+  * Center-top: passive 4-input vertical mini VU meters (`BT`, `ANA`, `USB`, `SPD`)
+  * Center-bottom: `SPECTRUM OUT` live 64-bin mini FFT (`20`, `100`, `300`, `1k`, `3k`, `10k`, `20k` log axis); tapping or pressing overlays the EQ curve directly onto the FFT
+  * Right column: vertical Output L/R peak-hold VU meters, vertical Master Volume fader (to the right of the VU meters), and Master `MUTE` button
+  * Default encoder cursor starts **unselected** on the Master Volume slider (emerald outline); press to select (solid emerald) and turn to adjust volume, press again to deselect and navigate
+* **Subpages (full 320 px width, no sidebar; `< Back` button and page title directly below the top status strip):**
+  * **Inputs / Mixer:**
+    * Four vertical channel strips (`BT`, `ANA` with `JACK IN`/`OPEN` badge, `USB`, `SPD`) with vertical volume fader, dual vertical L/R VU meters, center-detent `PAN` control (`L100`..`C`..`R100`), and `MUTE` toggle
+    * 2-level encoder navigation: Level 1 selects `< Back` or a channel strip; pressing enters Level 2 (`VOL`, `PAN`, `MUTE`, and box-exit stop) with the channel name filled solid emerald until deselected
+  * **Equalizer:**
+    * 10-band frequency response curve plot with `FFT ON`/`FFT OFF` (blue/white) and `EQ ON`/`EQ OFF` (orange/white) buttons inside the top-right of the plot and auto `PRE-GAIN` readout at bottom-right
+    * 10-band selector strip (`1`–`10`) and band parameter card with filter `TYPE` (`Peak`, `Low Shelf`, `High Shelf`, `Low Pass`, `High Pass`, `Notch`, `All Pass`), `FREQ`, `GAIN`, `Q` tiles, and touch `−`/`+` step buttons
+    * 2-level encoder navigation: Level 1 selects `< Back`, `FFT`, `EQ`, or Band `1`–`10`; pressing a band enters Level 2 (`TYPE`, `FREQ`, `GAIN`, `Q`, and band-exit stop)
+  * **Spectrum (FFT):**
+    * 5 source tap pills (`BT`, `ANA`, `USB`, `SPD`, `OUT`) above a full-height 64-bin log `AudioRealFFT` view with log-spaced ticks and gridlines (`20`, `50`, `100`, `200`, `500`, `1k`, `2k`, `5k`, `10k`, `20k`)
+  * **Meters:**
+    * Calibrated 10-channel tall vertical peak-hold VU meter bridge (`BT`, `ANA`, `USB`, `SPD` inputs separated by a divider from `OUT` L/R)
+  * **System / Status:**
+    * Side-by-side 60-second rolling sparkline graphs for CPU (`CPU0` / `CPU1` %) and RAM (`INT SRAM` / `EXT PSRAM` %)
+    * LCD backlight brightness slider (`32 kHz` PWM)
+    * `AMP RESET` button (pulses `RESETn` 250 ms and flashes bright green `RESET SENT` briefly on press) and Wi-Fi IP address / uptime status box
 
 ### Audio Processing Block Diagram
 
