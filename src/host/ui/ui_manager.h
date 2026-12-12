@@ -3,22 +3,24 @@
 #include <stdint.h>
 
 #include "config.h"
+#include "../hw/board_hw.h"
 
 class AudioEngine;
-class BoardHw;
+class SettingsStore;
 
 class UiManager {
 public:
     // Initializes TFT_eSPI (ILI9341V), PSRAM full-screen sprite, 32 kHz LEDC backlight PWM,
     // and FT6336G capacitive touch (bb_captouch). Must be called from Core 0.
-    bool begin(BoardHw& hw, AudioEngine& audio);
+    bool begin(BoardHw& hw, AudioEngine& audio, SettingsStore& settings);
 
     // Launches the Core 0 UI rendering and input polling task.
     bool startTask();
 
-    // Sets LCD backlight brightness (0..100%) using 32 kHz 10-bit LEDC PWM.
+    // Sets user target LCD backlight brightness (5..100%) and persists via NVS debounce.
     void setBacklightPercent(uint8_t percent);
     uint8_t backlightPercent() const { return backlightPct_; }
+    bool    isDisplayAwake() const { return displayAwake_; }
 
 private:
     static constexpr uint8_t kInputCount = 4;   // BT, Analog, USB, SPDIF
@@ -55,6 +57,13 @@ private:
         Pan,
     };
 
+    enum class SysEditTarget : uint8_t {
+        None = 0,
+        Backlight,
+        AmpOnDelay,
+        AmpOffDelay,
+    };
+
     enum class Screen : uint8_t {
         Home = 0,
         Inputs,
@@ -68,6 +77,11 @@ private:
     void taskLoop();
 
     void updateAudioMeters(uint32_t nowMs);
+    void updateBacklightStandby(uint32_t nowMs, bool audioDetected);
+    void applyBacklightPwm(float percent);
+    void wakeDisplay(uint32_t nowMs, const char* source);
+    void stepAmpOnDelay(int32_t steps);
+    void stepAmpOffDelay(int32_t steps);
     void sampleSystemStats(uint32_t nowMs);
     void adjustActiveEqParam(int32_t steps, bool fineStep);
     void triggerAmpResetFeedback(uint32_t nowMs);
@@ -76,6 +90,12 @@ private:
     void handleTap(int16_t x, int16_t y, bool isDrag);
 
     void render();
+    void renderLiveRegions();
+    void renderHomeLiveRegions();
+    void renderInputsLiveRegions();
+    void renderMetersLiveRegions();
+    void renderSystemLiveRegions();
+    void snapshotDrawnMeters();
     void drawStatusPill(int16_t x, int16_t y, int16_t w, int16_t h,
                         const char* text, uint16_t bg, uint16_t fg, uint16_t border);
     void drawHwStatusBadges(int16_t rightX, int16_t y);
@@ -110,11 +130,18 @@ private:
 
     BoardHw*        hw_                   = nullptr;
     AudioEngine*    audio_                = nullptr;
+    SettingsStore*  settings_             = nullptr;
 
     bool            spriteReady_          = false;
     bool            touchReady_           = false;
     bool            backlightReady_       = false;
     uint8_t         backlightPct_         = LCD_BL_DEFAULT_PCT;
+    float           appliedBacklightPct_  = static_cast<float>(LCD_BL_DEFAULT_PCT);
+    bool            displayAwake_         = true;
+    uint32_t        lastDisplayActivityMs_= 0;
+    uint32_t        lastBacklightTickMs_  = 0;
+    bool            touchWakeSwallow_     = false;
+    BoardStatus     lastRenderedStatus_{};
 
     Screen          screen_               = Screen::Home;
     bool            homeVolSelected_      = false; // true only when user presses to select Master Volume
@@ -132,11 +159,13 @@ private:
     EqParam         eqActiveParam_        = EqParam::Gain;
 
     // System edit & visual feedback state
-    bool            editingBacklight_     = false;
+    SysEditTarget   sysEditTarget_        = SysEditTarget::None;
     uint32_t        ampResetFlashUntilMs_ = 0;
 
     bool            homeEqOverlay_        = false;
     bool            dirty_                = true;
+    bool            sysLiveDirty_         = false;
+    bool            fftDirty_             = false;
 
     // Preview/UI state (wired to DSP/NVS in upcoming phases)
     float           masterVolDb_          = -20.0f;
@@ -162,13 +191,32 @@ private:
     };
     uint8_t         fftSourceIdx_         = 4;    // 0..4 (BT, ANA, USB, SPD, OUT)
 
-    // Live stereo meter smoothing & 1 s peak-hold (driven by AudioEngine)
+    // Live stereo meter smoothing & 1 s peak-hold per input + output (driven by AudioEngine)
+    float           liveInLeftDb_[kInputCount]  = {-80.0f, -80.0f, -80.0f, -80.0f};
+    float           liveInRightDb_[kInputCount] = {-80.0f, -80.0f, -80.0f, -80.0f};
+    float           peakInLeftDb_[kInputCount]  = {-80.0f, -80.0f, -80.0f, -80.0f};
+    float           peakInRightDb_[kInputCount] = {-80.0f, -80.0f, -80.0f, -80.0f};
+    uint32_t        peakInLeftMs_[kInputCount]  = {0};
+    uint32_t        peakInRightMs_[kInputCount] = {0};
+    bool            sourceDetected_[kInputCount]= {false, false, false, false};
+    uint32_t        lastSourceSigMs_[kInputCount] = {0};
     float           liveLeftDb_           = -80.0f;
     float           liveRightDb_          = -80.0f;
     float           peakLeftDb_           = -80.0f;
     float           peakRightDb_          = -80.0f;
     uint32_t        peakLeftTimeMs_       = 0;
     uint32_t        peakRightTimeMs_      = 0;
+    uint32_t        lastMeterUpdateMs_    = 0;
+
+    // Last pushed meter values so partial updates skip idle/unchanged meter regions
+    float           drawnInLeftDb_[kInputCount]  = {-80.0f, -80.0f, -80.0f, -80.0f};
+    float           drawnInRightDb_[kInputCount] = {-80.0f, -80.0f, -80.0f, -80.0f};
+    float           drawnInPkL_[kInputCount]     = {-80.0f, -80.0f, -80.0f, -80.0f};
+    float           drawnInPkR_[kInputCount]     = {-80.0f, -80.0f, -80.0f, -80.0f};
+    float           drawnOutLeftDb_              = -80.0f;
+    float           drawnOutRightDb_             = -80.0f;
+    float           drawnOutPkL_                 = -80.0f;
+    float           drawnOutPkR_                 = -80.0f;
 
     // Rolling 1 Hz CPU (Core 0 / Core 1) & RAM (Internal SRAM / PSRAM) telemetry history
     uint8_t         cpu0Hist_[kSysHistLen]  = {0};

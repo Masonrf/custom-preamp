@@ -13,6 +13,7 @@
 
 #include "../audio/audio_engine.h"
 #include "../hw/board_hw.h"
+#include "../hw/settings_store.h"
 #include "config.h"
 #include "pins_host.h"
 #include "telemetry.h"
@@ -48,6 +49,10 @@ constexpr uint16_t COL_MUTED       = rgb565(122, 150, 168); // #7A96A8 secondary
 constexpr uint16_t COL_DARK_TEXT   = rgb565(4, 24, 18);     // #041812 dark text on emerald/amber
 
 constexpr float    kMeterFloorDb          = -80.0f;
+constexpr float    kMeterFallDbPerSec     = 36.0f;  // Real-time bargraph decay rate (dB/s)
+constexpr float    kPeakReleaseDbPerSec   = 24.0f;  // Smooth peak-hold release after 1 s hold (dB/s)
+constexpr float    kMeterRedrawEpsDb      = 0.25f;  // Minimum dB change to push a partial meter region
+constexpr uint32_t kLiveRefreshIntervalMs = 33u;    // ~30 Hz partial-region meter / FFT refresh
 constexpr uint32_t kAmpResetFlashMs       = 900u;
 
 constexpr const char* kSidebarLabels[5]   = {"MIX", "EQ", "FFT", "MTR", "SYS"};
@@ -70,36 +75,148 @@ struct Rect {
     }
 };
 
-// Shared subpage Back button (Row 2 left, directly below top HW status strip)
-constexpr Rect kBackBtnRect        = {4,   20,  48,  17};
+// Shared subpage Back button: visual pill is {4, 20, 48, 17}; touch target extends to
+// the top-left bezel ({0, 0, 68, 41}) so fingertip taps register reliably without overlapping
+// any subpage controls (which begin at y >= 42).
+constexpr Rect kBackBtnRect          = {4,   20,  48,  17};
+constexpr Rect kBackBtnHitRect       = {0,   0,   68,  41};
 
-// Home screen hit rects
-constexpr Rect kHomeMiniPlotRect   = {56,  100, 178, 134};
-constexpr Rect kHomeFaderTouchRect = {282, 38,  36,  166};
-constexpr Rect kHomeMuteRect       = {244, 209, 66,  22};
-constexpr int16_t kHomeFaderY      = 46;
-constexpr int16_t kHomeFaderH      = 146;
+// Home screen hit rects (verified against drawHomeScreen coordinates)
+constexpr Rect kHomeMiniPlotRect     = {56,  100, 178, 134};
+constexpr Rect kHomeFaderTouchRect   = {282, 38,  38,  166};
+constexpr Rect kHomeMuteRect         = {240, 206, 76,  32};
+constexpr int16_t kHomeFaderY        = 46;
+constexpr int16_t kHomeFaderH        = 146;
 
-// Equalizer hit rects (FFT ON/OFF & EQ ON/OFF inside the EQ preview box)
-constexpr Rect kEqFftOverlayRect   = {199, 44,  54,  18};
-constexpr Rect kEqBypassRect       = {255, 44,  54,  18};
-constexpr Rect kEqBandDoneRect     = {12,  179, 50,  19};
-constexpr Rect kEqTypeBtnRect      = {64,  179, 118, 19};
-constexpr Rect kEqParamMinusRect   = {252, 179, 28,  20};
-constexpr Rect kEqParamPlusRect    = {281, 179, 28,  20};
+// Equalizer hit rects (verified against drawEqualizerScreen coordinates with generous finger margins)
+constexpr Rect kEqFftOverlayRect     = {196, 40,  58,  28};
+constexpr Rect kEqBypassRect         = {254, 40,  60,  28};
+constexpr Rect kEqBandDoneRect       = {8,   176, 55,  24};
+constexpr Rect kEqTypeBtnRect        = {64,  179, 118, 19};
+constexpr Rect kEqTypeBtnHitRect     = {63,  176, 124, 24};
+constexpr Rect kEqParamMinusRect     = {246, 176, 34,  24};
+constexpr Rect kEqParamPlusRect      = {280, 176, 34,  24};
 constexpr Rect kEqParamTileRects[3] = {
-    {14,  201, 93, 27},  // 0: FREQ
-    {113, 201, 93, 27},  // 1: GAIN
-    {212, 201, 93, 27},  // 2: Q
+    {14,  201, 93, 27},  // 0: FREQ (visual)
+    {113, 201, 93, 27},  // 1: GAIN (visual)
+    {212, 201, 93, 27},  // 2: Q    (visual)
+};
+constexpr Rect kEqParamTileHitRects[3] = {
+    {12,  201, 97, 35},  // 0: FREQ (touch)
+    {111, 201, 97, 35},  // 1: GAIN (touch)
+    {210, 201, 97, 35},  // 2: Q    (touch)
 };
 
-// System hit rects
-constexpr Rect kSysBlSliderRect    = {14,  166, 292, 22};
-constexpr Rect kSysAmpResetRect    = {8,   196, 149, 38};
+// System hit rects (verified against drawSystemScreen coordinates)
+constexpr Rect kSysBlSliderRect      = {8,   118, 304, 36};
+constexpr Rect kSysAmpOnCardRect     = {8,   156, 149, 36};
+constexpr Rect kSysAmpOnMinusRect    = {8,   164, 42,  28};
+constexpr Rect kSysAmpOnPlusRect     = {115, 164, 42,  28};
+constexpr Rect kSysAmpOffCardRect    = {163, 156, 149, 36};
+constexpr Rect kSysAmpOffMinusRect   = {163, 164, 42,  28};
+constexpr Rect kSysAmpOffPlusRect    = {270, 164, 42,  28};
+constexpr Rect kSysAmpResetRect      = {8,   196, 149, 38};
+constexpr Rect kSysAmpResetHitRect   = {8,   196, 149, 42};
+
+inline uint32_t elapsedSince(uint32_t nowMs, uint32_t sinceMs) {
+    const int32_t diff = static_cast<int32_t>(nowMs - sinceMs);
+    return (diff > 0) ? static_cast<uint32_t>(diff) : 0u;
+}
+
+// Discrete encoder / touch step presets for AMP ON (0.0..10.0 s) and AMP OFF (10 s..60 min, Never)
+constexpr uint16_t kAmpOnStepsMs[] = {
+    0, 100, 200, 300, 400, 500, 600, 700, 800, 900, 1000,
+    1500, 2000, 2500, 3000, 3500, 4000, 4500, 5000,
+    6000, 7000, 8000, 9000, 10000
+};
+constexpr size_t kAmpOnStepCount = sizeof(kAmpOnStepsMs) / sizeof(kAmpOnStepsMs[0]);
+
+constexpr uint16_t kAmpOffStepsSec[] = {
+    10, 15, 20, 30, 45, 60, 120, 180, 300, 600, 900, 1200, 1800, 2700, 3600, 0
+};
+constexpr size_t kAmpOffStepCount = sizeof(kAmpOffStepsSec) / sizeof(kAmpOffStepsSec[0]);
+
+void formatAmpOnDelay(uint16_t ms, char* buf, size_t len) {
+    snprintf(buf, len, "%.1f s", static_cast<float>(ms) / 1000.0f);
+}
+
+void formatAmpOffDelay(uint16_t sec, char* buf, size_t len) {
+    if (sec == 0u) {
+        snprintf(buf, len, "Never");
+    } else if (sec < 60u) {
+        snprintf(buf, len, "%u s", static_cast<unsigned>(sec));
+    } else if ((sec % 60u) == 0u) {
+        snprintf(buf, len, "%u min", static_cast<unsigned>(sec / 60u));
+    } else {
+        snprintf(buf, len, "%um%02us", static_cast<unsigned>(sec / 60u), static_cast<unsigned>(sec % 60u));
+    }
+}
+
+bool statusChanged(const BoardStatus& a, const BoardStatus& b) {
+    return a.ampFault         != b.ampFault ||
+           a.ampClipOtw       != b.ampClipOtw ||
+           a.codecError       != b.codecError ||
+           a.analogJack       != b.analogJack ||
+           a.ampInReset       != b.ampInReset ||
+           a.ampStandby       != b.ampStandby ||
+           a.ampResetActive   != b.ampResetActive ||
+           a.ampResetCooldown != b.ampResetCooldown ||
+           a.audioDetected    != b.audioDetected ||
+           a.audioSourceMask  != b.audioSourceMask;
+}
 
 TFT_eSPI    g_tft;
 TFT_eSprite g_sprite{&g_tft};
 BBCapTouch  g_touch;
+
+// Internal-SRAM staging buffer for contiguous 64-byte SPI FIFO bursts during partial-region blits
+constexpr size_t kBlitBufPixels = 2048;
+uint16_t         g_blitBuf[kBlitBufPixels];
+
+// Pushes a rectangular sub-region of g_sprite to g_tft using a single setAddrWindow() call
+// and contiguous pushPixels() bursts (eliminates per-row command/CS overhead of cropped pushSprite).
+void pushSpriteRegion(int16_t x, int16_t y, int16_t w, int16_t h) {
+    if (w <= 0 || h <= 0) return;
+    if (x < 0) { w += x; x = 0; }
+    if (y < 0) { h += y; y = 0; }
+    if (x >= static_cast<int16_t>(LCD_WIDTH) || y >= static_cast<int16_t>(LCD_HEIGHT)) return;
+    if (x + w > static_cast<int16_t>(LCD_WIDTH))  w = static_cast<int16_t>(LCD_WIDTH)  - x;
+    if (y + h > static_cast<int16_t>(LCD_HEIGHT)) h = static_cast<int16_t>(LCD_HEIGHT) - y;
+    if (w <= 0 || h <= 0) return;
+
+    const uint16_t* base = static_cast<const uint16_t*>(g_sprite.getPointer());
+    if (base == nullptr) return;
+
+    g_tft.startWrite();
+    g_tft.setAddrWindow(x, y, w, h);
+    const bool oldSwap = g_tft.getSwapBytes();
+    g_tft.setSwapBytes(false);
+
+    size_t buffered = 0;
+    for (int16_t row = 0; row < h; ++row) {
+        if (buffered + static_cast<size_t>(w) > kBlitBufPixels) {
+            g_tft.pushPixels(g_blitBuf, static_cast<uint32_t>(buffered));
+            buffered = 0;
+        }
+        const uint16_t* srcRow = base + static_cast<size_t>(y + row) * LCD_WIDTH + x;
+        memcpy(g_blitBuf + buffered, srcRow, static_cast<size_t>(w) * sizeof(uint16_t));
+        buffered += static_cast<size_t>(w);
+    }
+    if (buffered > 0) {
+        g_tft.pushPixels(g_blitBuf, static_cast<uint32_t>(buffered));
+    }
+
+    g_tft.setSwapBytes(oldSwap);
+    g_tft.endWrite();
+}
+
+inline bool meterPairChanged(float l, float r, float pkL, float pkR,
+                             float prevL, float prevR, float prevPkL, float prevPkR) {
+    return fabsf(l - prevL) >= kMeterRedrawEpsDb ||
+           fabsf(r - prevR) >= kMeterRedrawEpsDb ||
+           fabsf(pkL - prevPkL) >= kMeterRedrawEpsDb ||
+           fabsf(pkR - prevPkR) >= kMeterRedrawEpsDb;
+}
 
 float abs32ToDb(uint32_t peakAbs) {
     if (peakAbs == 0u) return kMeterFloorDb;
@@ -147,13 +264,36 @@ const char* touchSensorName(int sensorType) {
 
 }  // namespace
 
-bool UiManager::begin(BoardHw& hw, AudioEngine& audio) {
-    hw_    = &hw;
-    audio_ = &audio;
+bool UiManager::begin(BoardHw& hw, AudioEngine& audio, SettingsStore& settings) {
+    hw_       = &hw;
+    audio_    = &audio;
+    settings_ = &settings;
+
+    backlightPct_        = SettingsStore::clampBacklightPct(settings_->get().backlightPct);
+    appliedBacklightPct_ = static_cast<float>(backlightPct_);
+    masterVolDb_         = SettingsStore::clampVolumeDb(settings_->get().masterVolDb);
+    masterMuted_         = settings_->get().masterMuted;
+    displayAwake_        = true;
+    const uint32_t nowMs = millis();
+    lastDisplayActivityMs_ = nowMs;
+    lastBacklightTickMs_   = nowMs;
+    lastMeterUpdateMs_     = nowMs;
+
+    // Sync initial master volume, per-input mute states, and jack status to Core 1 AudioEngine
+    audio_->setMasterVolume(masterVolDb_, masterMuted_);
+    for (uint8_t i = 0; i < kInputCount; ++i) {
+        audio_->setInputMuted(i, inputMuted_[i]);
+    }
+    audio_->setAnalogJackConnected(hw_->status().analogJack);
 
     // 1. Initialize ILI9341V LCD via TFT_eSPI (FSPI / SPI2, 10 MHz)
+    //    IPS ILI9341V panel requires inversion ON (TFT_INVON) and BGR color order
+    //    (MADCTL bit 3 = 1) so dark obsidian (#080B0F) and emerald (#10B981) render accurately.
     g_tft.init();
     g_tft.setRotation(LCD_ROTATION);
+    g_tft.invertDisplay(true);
+    g_tft.writecommand(TFT_MADCTL);
+    g_tft.writedata(TFT_MAD_MV | TFT_MAD_BGR);
     g_tft.fillScreen(COL_BG);
 
     // 2. Allocate full-screen 320x240 RGB565 double-buffer sprite in Octal PSRAM (153.6 KB)
@@ -180,18 +320,20 @@ bool UiManager::begin(BoardHw& hw, AudioEngine& audio) {
     // 4. Initialize 32 kHz 10-bit LEDC backlight PWM on GPIO 38 (active HIGH)
     backlightReady_ = ledcAttach(PIN_LCD_BL, LCD_BL_PWM_FREQ_HZ, LCD_BL_PWM_RES_BITS);
     if (backlightReady_) {
-        setBacklightPercent(LCD_BL_DEFAULT_PCT);
+        applyBacklightPwm(appliedBacklightPct_);
     }
-    Serial.printf("[UI] Backlight PWM (GPIO %d): %s (%lu Hz, %u-bit, %u%%)\n",
+    Serial.printf("[UI] Backlight PWM (GPIO %d): %s (%lu Hz, %u-bit, %u%%, UI idle dim=%lu s)\n",
                   PIN_LCD_BL,
                   backlightReady_ ? "OK" : "FAILED",
                   static_cast<unsigned long>(LCD_BL_PWM_FREQ_HZ),
                   LCD_BL_PWM_RES_BITS,
-                  backlightPct_);
+                  backlightPct_,
+                  static_cast<unsigned long>(LCD_BL_IDLE_TIMEOUT_MS / 1000u));
 
     // 5. Prime initial CPU & SRAM telemetry baseline
     sampleSystemStats(millis());
 
+    lastRenderedStatus_ = hw_->status();
     dirty_ = true;
     render();
     return spriteReady_;
@@ -211,20 +353,129 @@ bool UiManager::startTask() {
     return ok == pdPASS;
 }
 
-void UiManager::setBacklightPercent(uint8_t percent) {
-    if (percent > 100u) percent = 100u;
-    backlightPct_ = percent;
+void UiManager::applyBacklightPwm(float percent) {
     if (!backlightReady_) return;
+    if (percent < 0.0f)   percent = 0.0f;
+    if (percent > 100.0f) percent = 100.0f;
 
     constexpr uint32_t kMaxDuty = (1u << LCD_BL_PWM_RES_BITS) - 1u;
     uint32_t duty = 0u;
-    if (percent > 0u) {
-        const float norm = static_cast<float>(percent) / 100.0f;
-        const float curved = 0.03f + 0.97f * (norm * norm);
+    if (percent > 0.05f) {
+        float curved = 0.0f;
+        if (percent >= 5.0f) {
+            const float norm = percent / 100.0f;
+            curved = 0.03f + 0.97f * (norm * norm);
+        } else {
+            // Smooth linear ramp to 0 between 5% and 0% during standby fade
+            constexpr float kAt5Pct = 0.03f + 0.97f * (0.05f * 0.05f);
+            curved = (percent / 5.0f) * kAt5Pct;
+        }
         duty = static_cast<uint32_t>(curved * static_cast<float>(kMaxDuty) + 0.5f);
         if (duty > kMaxDuty) duty = kMaxDuty;
     }
     ledcWrite(PIN_LCD_BL, duty);
+}
+
+void UiManager::setBacklightPercent(uint8_t percent) {
+    const uint8_t clamped = SettingsStore::clampBacklightPct(percent);
+    backlightPct_ = clamped;
+    if (settings_ != nullptr) {
+        settings_->setBacklightPct(clamped);
+    }
+    if (displayAwake_) {
+        appliedBacklightPct_ = static_cast<float>(clamped);
+        applyBacklightPwm(appliedBacklightPct_);
+    }
+}
+
+void UiManager::wakeDisplay(uint32_t nowMs, const char* source) {
+    lastDisplayActivityMs_ = nowMs;
+    if (!displayAwake_) {
+        displayAwake_ = true;
+        dirty_        = true;
+        Serial.printf("[UI] Display woken by %s -> backlight %u%%\n",
+                      source, static_cast<unsigned>(backlightPct_));
+    }
+}
+
+void UiManager::updateBacklightStandby(uint32_t nowMs, bool audioDetected) {
+    // Display dimming uses its own 60 s UI-inactivity timer (separate from AMP OFF DELAY),
+    // and stays awake / wakes immediately whenever audio is present.
+    if (audioDetected) {
+        wakeDisplay(nowMs, "audio");
+    } else if (displayAwake_ && LCD_BL_IDLE_TIMEOUT_MS > 0u) {
+        if (elapsedSince(nowMs, lastDisplayActivityMs_) >= LCD_BL_IDLE_TIMEOUT_MS) {
+            displayAwake_ = false;
+            Serial.printf("[UI] Display idle standby (no audio/UI input for %lu s) -> backlight 0%%\n",
+                          static_cast<unsigned long>(LCD_BL_IDLE_TIMEOUT_MS / 1000u));
+        }
+    }
+
+    const float targetPct = displayAwake_ ? static_cast<float>(backlightPct_) : 0.0f;
+    const uint32_t dtMs   = elapsedSince(nowMs, lastBacklightTickMs_);
+    lastBacklightTickMs_  = nowMs;
+
+    if (fabsf(appliedBacklightPct_ - targetPct) > 0.05f) {
+        const float maxStep = (static_cast<float>(dtMs) * 100.0f) / static_cast<float>(LCD_BL_FADE_MS);
+        if (appliedBacklightPct_ < targetPct) {
+            appliedBacklightPct_ = fminf(targetPct, appliedBacklightPct_ + maxStep);
+        } else {
+            appliedBacklightPct_ = fmaxf(targetPct, appliedBacklightPct_ - maxStep);
+        }
+        applyBacklightPwm(appliedBacklightPct_);
+    }
+}
+
+void UiManager::stepAmpOnDelay(int32_t steps) {
+    if (steps == 0) return;
+    const uint16_t cur = hw_->ampOnDelayMs();
+    int32_t bestIdx = 0;
+    uint32_t bestDiff = UINT32_MAX;
+    for (size_t i = 0; i < kAmpOnStepCount; ++i) {
+        const uint32_t d = (kAmpOnStepsMs[i] > cur) ? (kAmpOnStepsMs[i] - cur) : (cur - kAmpOnStepsMs[i]);
+        if (d < bestDiff) {
+            bestDiff = d;
+            bestIdx  = static_cast<int32_t>(i);
+        }
+    }
+    int32_t nextIdx = bestIdx + steps;
+    if (nextIdx < 0) nextIdx = 0;
+    if (nextIdx >= static_cast<int32_t>(kAmpOnStepCount)) {
+        nextIdx = static_cast<int32_t>(kAmpOnStepCount - 1);
+    }
+    const uint16_t nextMs = kAmpOnStepsMs[nextIdx];
+    hw_->setAmpOnDelayMs(nextMs);
+    if (settings_ != nullptr) {
+        settings_->setAmpOnDelayMs(nextMs);
+    }
+    dirty_ = true;
+}
+
+void UiManager::stepAmpOffDelay(int32_t steps) {
+    if (steps == 0) return;
+    const uint16_t cur = hw_->ampOffDelaySec();
+    int32_t bestIdx = static_cast<int32_t>(kAmpOffStepCount - 1);
+    if (cur != 0u) {
+        uint32_t bestDiff = UINT32_MAX;
+        for (size_t i = 0; i + 1 < kAmpOffStepCount; ++i) {
+            const uint32_t d = (kAmpOffStepsSec[i] > cur) ? (kAmpOffStepsSec[i] - cur) : (cur - kAmpOffStepsSec[i]);
+            if (d < bestDiff) {
+                bestDiff = d;
+                bestIdx  = static_cast<int32_t>(i);
+            }
+        }
+    }
+    int32_t nextIdx = bestIdx + steps;
+    if (nextIdx < 0) nextIdx = 0;
+    if (nextIdx >= static_cast<int32_t>(kAmpOffStepCount)) {
+        nextIdx = static_cast<int32_t>(kAmpOffStepCount - 1);
+    }
+    const uint16_t nextSec = kAmpOffStepsSec[nextIdx];
+    hw_->setAmpOffDelaySec(nextSec);
+    if (settings_ != nullptr) {
+        settings_->setAmpOffDelaySec(nextSec);
+    }
+    dirty_ = true;
 }
 
 void UiManager::uiTaskTrampoline(void* arg) {
@@ -235,20 +486,44 @@ void UiManager::taskLoop() {
     for (;;) {
         const uint32_t nowMs = millis();
 
-        // 1. Poll encoder, push switch, and hardware status/amp FSM on Core 0
+        // 1. Update live per-source audio meters & audio detection from AudioEngine -> BoardHw
+        updateAudioMeters(nowMs);
+
+        // 2. Poll encoder, push switch, hardware status pins, and amp standby/fault FSM on Core 0
         hw_->update();
+        const BoardStatus st = hw_->status();
+        audio_->setAnalogJackConnected(st.analogJack);
+        if (statusChanged(st, lastRenderedStatus_)) {
+            lastRenderedStatus_ = st;
+            dirty_ = true;
+        }
+
         const int32_t encDelta = hw_->consumeEncoderDelta();
         const bool btnPressed  = hw_->consumeButtonPressed();
         if (encDelta != 0 || btnPressed) {
-            handleEncoder(encDelta, btnPressed);
+            if (!displayAwake_) {
+                // First encoder action wakes display without accidentally changing a control
+                wakeDisplay(nowMs, "encoder");
+            } else {
+                lastDisplayActivityMs_ = nowMs;
+                handleEncoder(encDelta, btnPressed);
+            }
         }
 
-        // 2. Poll FT6336G capacitive touch
+        // 3. Poll FT6336G capacitive touch
         if (touchReady_) {
             handleTouch(nowMs);
         }
 
-        // 3. Expire temporary AMP RESET green confirmation flash
+        // 4. Update display backlight standby / smooth wake-sleep fade
+        updateBacklightStandby(nowMs, st.audioDetected);
+
+        // 5. Flush debounced NVS settings writes on Core 0
+        if (settings_ != nullptr) {
+            settings_->update(nowMs);
+        }
+
+        // 6. Expire temporary AMP RESET green confirmation flash
         if (ampResetFlashUntilMs_ != 0u &&
             static_cast<int32_t>(nowMs - ampResetFlashUntilMs_) >= 0) {
             ampResetFlashUntilMs_ = 0u;
@@ -257,54 +532,96 @@ void UiManager::taskLoop() {
             }
         }
 
-        // 4. Update live L/R audio meters & 1 s peak-hold from AudioEngine
-        updateAudioMeters(nowMs);
-
-        // 5. Sample per-core CPU % & internal SRAM % at 1 Hz for rolling 60 s graphs
-        if (static_cast<uint32_t>(nowMs - lastSysTickMs_) >= 1000u) {
+        // 7. Sample per-core CPU % & internal SRAM % at 1 Hz for rolling 60 s graphs
+        if (elapsedSince(nowMs, lastSysTickMs_) >= 1000u) {
             lastSysTickMs_ = nowMs;
             sampleSystemStats(nowMs);
             if (screen_ == Screen::System) {
-                dirty_ = true;
+                sysLiveDirty_ = true;
             }
         }
 
-        // 6. Periodic refresh for live meters (~10 Hz)
-        if (static_cast<uint32_t>(nowMs - lastSlowTickMs_) >= 100u) {
-            lastSlowTickMs_ = nowMs;
-            if (screen_ == Screen::Home || screen_ == Screen::Meters ||
-                screen_ == Screen::Inputs) {
-                dirty_ = true;
-            }
-        }
-
-        // 7. Render if dirty (capped to ~15 fps so SPI pushes never starve Core 0)
-        if (dirty_ && static_cast<uint32_t>(nowMs - lastRenderMs_) >= 65u) {
+        // 8. Full-screen redraw when UI state / navigation / badges changed,
+        //    otherwise fast ~30 Hz partial-region updates for live meters, FFT, and 1 Hz System graphs.
+        if (dirty_ && elapsedSince(nowMs, lastRenderMs_) >= 33u) {
             render();
-            lastRenderMs_ = millis();
-            dirty_ = false;
+            lastRenderMs_   = millis();
+            lastSlowTickMs_ = lastRenderMs_;
+            dirty_          = false;
+            sysLiveDirty_   = false;
+            fftDirty_       = false;
+        } else if (displayAwake_ && elapsedSince(nowMs, lastSlowTickMs_) >= kLiveRefreshIntervalMs) {
+            lastSlowTickMs_ = nowMs;
+            renderLiveRegions();
         }
 
-        vTaskDelay(pdMS_TO_TICKS(15));
+        vTaskDelay(pdMS_TO_TICKS(10));
     }
 }
 
 void UiManager::updateAudioMeters(uint32_t nowMs) {
     const AudioPassthroughStats stats = audio_->readAndResetStats();
-    const float rawL = abs32ToDb(stats.peakLeftAbs);
-    const float rawR = abs32ToDb(stats.peakRightAbs);
+    const uint32_t dtMs = elapsedSince(nowMs, lastMeterUpdateMs_);
+    lastMeterUpdateMs_  = nowMs;
+    const float dtSec   = fminf(0.25f, static_cast<float>(dtMs) / 1000.0f);
+    const float decayDb = kMeterFallDbPerSec * dtSec;
+    const float pkDrop  = kPeakReleaseDbPerSec * dtSec;
 
-    constexpr float kDecayPerTickDb = 0.45f;
-    liveLeftDb_  = (rawL > liveLeftDb_)  ? rawL : fmaxf(kMeterFloorDb, liveLeftDb_  - kDecayPerTickDb);
-    liveRightDb_ = (rawR > liveRightDb_) ? rawR : fmaxf(kMeterFloorDb, liveRightDb_ - kDecayPerTickDb);
+    uint8_t detectedMask = 0u;
+    for (uint8_t i = 0; i < kInputCount; ++i) {
+        const float rawL = abs32ToDb(stats.inputPeakLeftAbs[i]);
+        const float rawR = abs32ToDb(stats.inputPeakRightAbs[i]);
 
-    if (liveLeftDb_ >= peakLeftDb_ || static_cast<uint32_t>(nowMs - peakLeftTimeMs_) >= METER_PEAK_HOLD_MS) {
+        liveInLeftDb_[i]  = (rawL > liveInLeftDb_[i])  ? rawL : fmaxf(kMeterFloorDb, liveInLeftDb_[i]  - decayDb);
+        liveInRightDb_[i] = (rawR > liveInRightDb_[i]) ? rawR : fmaxf(kMeterFloorDb, liveInRightDb_[i] - decayDb);
+
+        if (liveInLeftDb_[i] >= peakInLeftDb_[i]) {
+            peakInLeftDb_[i] = liveInLeftDb_[i];
+            peakInLeftMs_[i] = nowMs;
+        } else if (elapsedSince(nowMs, peakInLeftMs_[i]) >= METER_PEAK_HOLD_MS) {
+            peakInLeftDb_[i] = fmaxf(liveInLeftDb_[i], peakInLeftDb_[i] - pkDrop);
+        }
+
+        if (liveInRightDb_[i] >= peakInRightDb_[i]) {
+            peakInRightDb_[i] = liveInRightDb_[i];
+            peakInRightMs_[i] = nowMs;
+        } else if (elapsedSince(nowMs, peakInRightMs_[i]) >= METER_PEAK_HOLD_MS) {
+            peakInRightDb_[i] = fmaxf(liveInRightDb_[i], peakInRightDb_[i] - pkDrop);
+        }
+
+        const uint8_t bit = static_cast<uint8_t>(1u << i);
+        if ((stats.sourceSignalMask & bit) != 0u) {
+            sourceDetected_[i]  = true;
+            lastSourceSigMs_[i] = nowMs;
+        } else if (sourceDetected_[i] &&
+                   elapsedSince(nowMs, lastSourceSigMs_[i]) >= AUDIO_DETECT_HOLD_MS) {
+            sourceDetected_[i] = false;
+        }
+        if (sourceDetected_[i]) {
+            detectedMask |= bit;
+        }
+    }
+
+    hw_->setAudioDetected(detectedMask != 0u, detectedMask);
+
+    const float rawOutL = abs32ToDb(stats.outPeakLeftAbs);
+    const float rawOutR = abs32ToDb(stats.outPeakRightAbs);
+
+    liveLeftDb_  = (rawOutL > liveLeftDb_)  ? rawOutL : fmaxf(kMeterFloorDb, liveLeftDb_  - decayDb);
+    liveRightDb_ = (rawOutR > liveRightDb_) ? rawOutR : fmaxf(kMeterFloorDb, liveRightDb_ - decayDb);
+
+    if (liveLeftDb_ >= peakLeftDb_) {
         peakLeftDb_     = liveLeftDb_;
         peakLeftTimeMs_ = nowMs;
+    } else if (elapsedSince(nowMs, peakLeftTimeMs_) >= METER_PEAK_HOLD_MS) {
+        peakLeftDb_ = fmaxf(liveLeftDb_, peakLeftDb_ - pkDrop);
     }
-    if (liveRightDb_ >= peakRightDb_ || static_cast<uint32_t>(nowMs - peakRightTimeMs_) >= METER_PEAK_HOLD_MS) {
+
+    if (liveRightDb_ >= peakRightDb_) {
         peakRightDb_     = liveRightDb_;
         peakRightTimeMs_ = nowMs;
+    } else if (elapsedSince(nowMs, peakRightTimeMs_) >= METER_PEAK_HOLD_MS) {
+        peakRightDb_ = fmaxf(liveRightDb_, peakRightDb_ - pkDrop);
     }
 }
 
@@ -420,7 +737,7 @@ uint8_t UiManager::focusCountForScreen(Screen s) const {
         case Screen::Equalizer: return 13;  // Level 1: 0=Back, 1=FFT+, 2=Bypass, 3..12 = Band 1..10 boxes
         case Screen::Spectrum:  return 6;   // 0=Back, 1..5 = BT, ANA, USB, SPD, OUT
         case Screen::Meters:    return 1;   // 0=Back
-        case Screen::System:    return 3;   // 0=Back, 1=Backlight, 2=Amp Reset
+        case Screen::System:    return 5;   // 0=Back, 1=Backlight, 2=AmpOnDelay, 3=AmpOffDelay, 4=AmpReset
     }
     return 1;
 }
@@ -435,22 +752,28 @@ void UiManager::goToScreen(Screen next) {
     eqInBandBox_      = false;
     eqSubFocus_       = 0;
     eqEditTarget_     = EqEditTarget::None;
-    editingBacklight_ = false;
+    sysEditTarget_    = SysEditTarget::None;
     dirty_ = true;
 }
 
 void UiManager::handleEncoder(int32_t delta, bool pressed) {
     // 1. Active Value Edit Modes (turn modifies value, press exits Edit Mode)
-    if (screen_ == Screen::System && editingBacklight_) {
+    if (screen_ == Screen::System && sysEditTarget_ != SysEditTarget::None) {
         if (delta != 0) {
-            int32_t nextPct = static_cast<int32_t>(backlightPct_) + delta * 5;
-            if (nextPct < 5)   nextPct = 5;
-            if (nextPct > 100) nextPct = 100;
-            setBacklightPercent(static_cast<uint8_t>(nextPct));
-            dirty_ = true;
+            if (sysEditTarget_ == SysEditTarget::Backlight) {
+                int32_t nextPct = static_cast<int32_t>(backlightPct_) + delta * 5;
+                if (nextPct < 5)   nextPct = 5;
+                if (nextPct > 100) nextPct = 100;
+                setBacklightPercent(static_cast<uint8_t>(nextPct));
+                dirty_ = true;
+            } else if (sysEditTarget_ == SysEditTarget::AmpOnDelay) {
+                stepAmpOnDelay(delta);
+            } else if (sysEditTarget_ == SysEditTarget::AmpOffDelay) {
+                stepAmpOffDelay(delta);
+            }
         }
         if (pressed) {
-            editingBacklight_ = false;
+            sysEditTarget_ = SysEditTarget::None;
             dirty_ = true;
         }
         return;
@@ -465,6 +788,7 @@ void UiManager::handleEncoder(int32_t delta, bool pressed) {
                 if (v > VOLUME_MAX_DB) v = VOLUME_MAX_DB;
                 inputVolDb_[ch] = v;
                 inputMuted_[ch] = (v <= VOLUME_MIN_DB);
+                audio_->setInputMuted(ch, inputMuted_[ch]);
             } else if (inputEditTarget_ == InputEditTarget::Pan) {
                 int32_t p = static_cast<int32_t>(inputPan_[ch]) + delta * 5;
                 if (p < -100) p = -100;
@@ -526,7 +850,10 @@ void UiManager::handleEncoder(int32_t delta, bool pressed) {
             switch (inputSubFocus_) {
                 case 0: inputEditTarget_ = InputEditTarget::Volume; break;
                 case 1: inputEditTarget_ = InputEditTarget::Pan;    break;
-                case 2: inputMuted_[ch]  = !inputMuted_[ch];        break;
+                case 2:
+                    inputMuted_[ch] = !inputMuted_[ch];
+                    audio_->setInputMuted(ch, inputMuted_[ch]);
+                    break;
                 default:
                     inputBoxActive_ = -1;
                     inputSubFocus_  = 0;
@@ -570,6 +897,8 @@ void UiManager::handleEncoder(int32_t delta, bool pressed) {
             if (masterVolDb_ < VOLUME_MIN_DB) masterVolDb_ = VOLUME_MIN_DB;
             if (masterVolDb_ > VOLUME_MAX_DB) masterVolDb_ = VOLUME_MAX_DB;
             masterMuted_ = (masterVolDb_ <= VOLUME_MIN_DB);
+            audio_->setMasterVolume(masterVolDb_, masterMuted_);
+            if (settings_ != nullptr) settings_->setMasterVolume(masterVolDb_, masterMuted_);
             dirty_ = true;
         }
         if (pressed) {
@@ -610,6 +939,8 @@ void UiManager::handleEncoder(int32_t delta, bool pressed) {
                     break;
                 case 6:
                     masterMuted_ = !masterMuted_;
+                    audio_->setMasterVolume(masterVolDb_, masterMuted_);
+                    if (settings_ != nullptr) settings_->setMasterVolume(masterVolDb_, masterMuted_);
                     dirty_ = true;
                     break;
                 default:
@@ -665,9 +996,15 @@ void UiManager::handleEncoder(int32_t delta, bool pressed) {
             if (focusIdx_ == 0) {
                 goToScreen(Screen::Home);
             } else if (focusIdx_ == 1) {
-                editingBacklight_ = true;
+                sysEditTarget_ = SysEditTarget::Backlight;
                 dirty_ = true;
             } else if (focusIdx_ == 2) {
+                sysEditTarget_ = SysEditTarget::AmpOnDelay;
+                dirty_ = true;
+            } else if (focusIdx_ == 3) {
+                sysEditTarget_ = SysEditTarget::AmpOffDelay;
+                dirty_ = true;
+            } else if (focusIdx_ == 4) {
                 triggerAmpResetFeedback(millis());
             }
             break;
@@ -681,21 +1018,33 @@ void UiManager::handleTouch(uint32_t nowMs) {
         const int16_t ty = static_cast<int16_t>(ti.y[0]);
 
         if (!touchWasDown_) {
+            touchWasDown_ = true;
+            if (!displayAwake_) {
+                // First touch wakes display without accidentally activating a hidden control
+                wakeDisplay(nowMs, "touch");
+                touchWakeSwallow_ = true;
+                return;
+            }
+            lastDisplayActivityMs_ = nowMs;
+            touchWakeSwallow_      = false;
             if (static_cast<uint32_t>(nowMs - lastTouchUpMs_) >= 50u) {
                 handleTap(tx, ty, false);
             }
-            touchWasDown_ = true;
         } else {
-            handleTap(tx, ty, true);
+            lastDisplayActivityMs_ = nowMs;
+            if (!touchWakeSwallow_) {
+                handleTap(tx, ty, true);
+            }
         }
     } else if (touchWasDown_) {
-        touchWasDown_  = false;
-        lastTouchUpMs_ = nowMs;
+        touchWasDown_     = false;
+        touchWakeSwallow_ = false;
+        lastTouchUpMs_    = nowMs;
     }
 }
 
 void UiManager::handleTap(int16_t x, int16_t y, bool isDrag) {
-    if (!isDrag && screen_ != Screen::Home && kBackBtnRect.contains(x, y)) {
+    if (!isDrag && screen_ != Screen::Home && kBackBtnHitRect.contains(x, y)) {
         goToScreen(Screen::Home);
         return;
     }
@@ -709,6 +1058,8 @@ void UiManager::handleTap(int16_t x, int16_t y, bool isDrag) {
                 if (norm > 1.0f) norm = 1.0f;
                 masterVolDb_ = roundf((VOLUME_MIN_DB + norm * (VOLUME_MAX_DB - VOLUME_MIN_DB)) * 2.0f) * 0.5f;
                 masterMuted_ = (masterVolDb_ <= VOLUME_MIN_DB);
+                audio_->setMasterVolume(masterVolDb_, masterMuted_);
+                if (settings_ != nullptr) settings_->setMasterVolume(masterVolDb_, masterMuted_);
                 focusIdx_        = 7;
                 homeVolSelected_ = false;
                 dirty_ = true;
@@ -716,8 +1067,9 @@ void UiManager::handleTap(int16_t x, int16_t y, bool isDrag) {
             }
             if (isDrag) return;
 
-            if (x < 50 && y >= 19) {
-                const int16_t idx = (y - 19) / 44;
+            if (x < 52 && y >= 19) {
+                int16_t idx = (y - 19) / 44;
+                if (idx > 4) idx = 4;
                 if (idx == 0) goToScreen(Screen::Inputs);
                 else if (idx == 1) goToScreen(Screen::Equalizer);
                 else if (idx == 2) goToScreen(Screen::Spectrum);
@@ -728,6 +1080,8 @@ void UiManager::handleTap(int16_t x, int16_t y, bool isDrag) {
 
             if (kHomeMuteRect.contains(x, y)) {
                 masterMuted_ = !masterMuted_;
+                audio_->setMasterVolume(masterVolDb_, masterMuted_);
+                if (settings_ != nullptr) settings_->setMasterVolume(masterVolDb_, masterMuted_);
                 dirty_ = true;
                 return;
             }
@@ -749,6 +1103,7 @@ void UiManager::handleTap(int16_t x, int16_t y, bool isDrag) {
                     if (norm > 1.0f) norm = 1.0f;
                     inputVolDb_[i] = roundf((VOLUME_MIN_DB + norm * (VOLUME_MAX_DB - VOLUME_MIN_DB)) * 2.0f) * 0.5f;
                     inputMuted_[i] = (inputVolDb_[i] <= VOLUME_MIN_DB);
+                    audio_->setInputMuted(i, inputMuted_[i]);
                     focusIdx_        = static_cast<int8_t>(i + 1);
                     inputBoxActive_  = static_cast<int8_t>(i);
                     inputSubFocus_   = 0;
@@ -756,9 +1111,10 @@ void UiManager::handleTap(int16_t x, int16_t y, bool isDrag) {
                     dirty_ = true;
                     return;
                 }
-                const Rect panHit{static_cast<int16_t>(sx + 4), 170, 64, 28};
+                // Visual pan bar in drawPanControl(sx + 6, 172, 60, 24) has bx = sx + 11, bw = 50
+                const Rect panHit{static_cast<int16_t>(sx + 2), 168, 68, 30};
                 if (panHit.contains(x, y)) {
-                    float norm = static_cast<float>(x - (sx + 8)) / 56.0f;
+                    float norm = static_cast<float>(x - (sx + 11)) / 50.0f;
                     if (norm < 0.0f) norm = 0.0f;
                     if (norm > 1.0f) norm = 1.0f;
                     int32_t pan = static_cast<int32_t>(roundf((norm * 2.0f - 1.0f) * 100.0f));
@@ -772,7 +1128,7 @@ void UiManager::handleTap(int16_t x, int16_t y, bool isDrag) {
                     return;
                 }
                 if (!isDrag) {
-                    const Rect headerHit{sx, 42, 72, 26};
+                    const Rect headerHit{sx, 42, 72, 29};
                     if (headerHit.contains(x, y)) {
                         focusIdx_ = static_cast<int8_t>(i + 1);
                         if (inputBoxActive_ == static_cast<int8_t>(i)) {
@@ -785,9 +1141,10 @@ void UiManager::handleTap(int16_t x, int16_t y, bool isDrag) {
                         dirty_ = true;
                         return;
                     }
-                    const Rect muteHit{static_cast<int16_t>(sx + 5), 202, 62, 26};
+                    const Rect muteHit{static_cast<int16_t>(sx + 2), 200, 68, 32};
                     if (muteHit.contains(x, y)) {
                         inputMuted_[i]   = !inputMuted_[i];
+                        audio_->setInputMuted(i, inputMuted_[i]);
                         focusIdx_        = static_cast<int8_t>(i + 1);
                         inputBoxActive_  = static_cast<int8_t>(i);
                         inputSubFocus_   = 2;
@@ -824,7 +1181,7 @@ void UiManager::handleTap(int16_t x, int16_t y, bool isDrag) {
                 dirty_ = true;
                 return;
             }
-            if (kEqTypeBtnRect.contains(x, y)) {
+            if (kEqTypeBtnHitRect.contains(x, y)) {
                 const uint8_t next = static_cast<uint8_t>(
                     (static_cast<uint8_t>(eqType_[eqSelectedBand_]) + 1u) %
                     static_cast<uint8_t>(EqFilterType::Count));
@@ -845,7 +1202,7 @@ void UiManager::handleTap(int16_t x, int16_t y, bool isDrag) {
                 return;
             }
             for (uint8_t p = 0; p < 3; ++p) {
-                if (kEqParamTileRects[p].contains(x, y)) {
+                if (kEqParamTileHitRects[p].contains(x, y)) {
                     const EqEditTarget targets[3] = {
                         EqEditTarget::Freq, EqEditTarget::Gain, EqEditTarget::Q
                     };
@@ -858,7 +1215,7 @@ void UiManager::handleTap(int16_t x, int16_t y, bool isDrag) {
                 }
             }
             for (uint8_t i = 0; i < EQ_BAND_COUNT; ++i) {
-                const Rect pill{static_cast<int16_t>(11 + i * 30), 144, 28, 28};
+                const Rect pill{static_cast<int16_t>(10 + i * 30), 140, 30, 35};
                 if (pill.contains(x, y)) {
                     eqSelectedBand_ = i;
                     eqInBandBox_    = false;
@@ -873,7 +1230,7 @@ void UiManager::handleTap(int16_t x, int16_t y, bool isDrag) {
         case Screen::Spectrum: {
             if (isDrag) return;
             for (uint8_t i = 0; i < 5; ++i) {
-                const Rect pill{static_cast<int16_t>(8 + i * 61), 42, 57, 22};
+                const Rect pill{static_cast<int16_t>(6 + i * 61), 41, 61, 28};
                 if (pill.contains(x, y)) {
                     fftSourceIdx_ = i;
                     focusIdx_     = static_cast<int8_t>(1 + i);
@@ -892,14 +1249,58 @@ void UiManager::handleTap(int16_t x, int16_t y, bool isDrag) {
                 uint8_t pct = static_cast<uint8_t>(norm * 100.0f + 0.5f);
                 if (pct < 5u) pct = 5u;
                 setBacklightPercent(pct);
-                focusIdx_         = 1;
-                editingBacklight_ = false;
-                dirty_            = true;
+                focusIdx_      = 1;
+                sysEditTarget_ = SysEditTarget::None;
+                dirty_         = true;
                 return;
             }
-            if (!isDrag && kSysAmpResetRect.contains(x, y)) {
-                focusIdx_         = 2;
-                editingBacklight_ = false;
+            if (isDrag) return;
+
+            if (kSysAmpOnMinusRect.contains(x, y)) {
+                focusIdx_      = 2;
+                sysEditTarget_ = SysEditTarget::None;
+                stepAmpOnDelay(-1);
+                return;
+            }
+            if (kSysAmpOnPlusRect.contains(x, y)) {
+                focusIdx_      = 2;
+                sysEditTarget_ = SysEditTarget::None;
+                stepAmpOnDelay(1);
+                return;
+            }
+            if (kSysAmpOnCardRect.contains(x, y)) {
+                focusIdx_      = 2;
+                sysEditTarget_ = (sysEditTarget_ == SysEditTarget::AmpOnDelay)
+                                     ? SysEditTarget::None
+                                     : SysEditTarget::AmpOnDelay;
+                dirty_         = true;
+                return;
+            }
+
+            if (kSysAmpOffMinusRect.contains(x, y)) {
+                focusIdx_      = 3;
+                sysEditTarget_ = SysEditTarget::None;
+                stepAmpOffDelay(-1);
+                return;
+            }
+            if (kSysAmpOffPlusRect.contains(x, y)) {
+                focusIdx_      = 3;
+                sysEditTarget_ = SysEditTarget::None;
+                stepAmpOffDelay(1);
+                return;
+            }
+            if (kSysAmpOffCardRect.contains(x, y)) {
+                focusIdx_      = 3;
+                sysEditTarget_ = (sysEditTarget_ == SysEditTarget::AmpOffDelay)
+                                     ? SysEditTarget::None
+                                     : SysEditTarget::AmpOffDelay;
+                dirty_         = true;
+                return;
+            }
+
+            if (kSysAmpResetHitRect.contains(x, y)) {
+                focusIdx_      = 4;
+                sysEditTarget_ = SysEditTarget::None;
                 triggerAmpResetFeedback(millis());
                 return;
             }
@@ -925,32 +1326,33 @@ void UiManager::drawStatusPill(int16_t x, int16_t y, int16_t w, int16_t h,
 void UiManager::drawHwStatusBadges(int16_t rightX, int16_t y) {
     const BoardStatus st = hw_->status();
 
-    // 1. CODEC ERR / CODEC ERR! (rightmost, w=67)
+    // 1. CODEC OKAY / CODEC ERR! (rightmost, w=67)
     const int16_t dacX = static_cast<int16_t>(rightX - 67);
     drawStatusPill(dacX, y, 67, 14,
-                   st.codecError ? "CODEC ERR!" : "CODEC ERR",
+                   st.codecError ? "CODEC ERR!" : "CODEC OKAY",
                    st.codecError ? COL_RED : COL_CARD,
                    st.codecError ? COL_TEXT : COL_EMERALD,
                    st.codecError ? COL_RED : COL_BORDER);
 
-    // 2. AMP CLIP/OTW / AMP CLIP/OTW! (w=85)
+    // 2. AMP OKAY / AMP CLIP/OTW! (w=85)
     const int16_t clipX = static_cast<int16_t>(dacX - 88);
     drawStatusPill(clipX, y, 85, 14,
-                   st.ampClipOtw ? "AMP CLIP/OTW!" : "AMP CLIP/OTW",
+                   st.ampClipOtw ? "AMP CLIP/OTW!" : "AMP OKAY",
                    st.ampClipOtw ? COL_AMBER : COL_CARD,
                    st.ampClipOtw ? COL_DARK_TEXT : COL_EMERALD,
                    st.ampClipOtw ? COL_AMBER : COL_BORDER);
 
-    // 3. AMP FAULT / AMP FAULT! (w=68)
+    // 3. AMP ON / AMP OFF / AMP FAULT! (w=68)
+    //    - Faulted:       "AMP FAULT!" solid red fill, light text
+    //    - In reset:      "AMP OFF"    dark card bg, emerald text, border
+    //    - Not in reset:  "AMP ON"     solid emerald fill, dark text
     const int16_t ampX = static_cast<int16_t>(clipX - 71);
-    if (st.ampResetActive) {
-        drawStatusPill(ampX, y, 68, 14, "AMP RST", COL_GREEN_FLASH, COL_DARK_TEXT, COL_GREEN_FLASH);
+    if (st.ampFault) {
+        drawStatusPill(ampX, y, 68, 14, "AMP FAULT!", COL_RED, COL_TEXT, COL_RED);
+    } else if (st.ampInReset) {
+        drawStatusPill(ampX, y, 68, 14, "AMP OFF", COL_CARD, COL_EMERALD, COL_BORDER);
     } else {
-        drawStatusPill(ampX, y, 68, 14,
-                       st.ampFault ? "AMP FAULT!" : "AMP FAULT",
-                       st.ampFault ? COL_RED : COL_CARD,
-                       st.ampFault ? COL_TEXT : COL_EMERALD,
-                       st.ampFault ? COL_RED : COL_BORDER);
+        drawStatusPill(ampX, y, 68, 14, "AMP ON", COL_EMERALD, COL_DARK_TEXT, COL_EMERALD);
     }
 }
 
@@ -1383,19 +1785,20 @@ void UiManager::drawHomeScreen() {
     g_sprite.setTextColor(COL_MUTED, COL_CARD);
     g_sprite.drawString("INPUT METERS", 63, 29, 1);
 
+    const BoardStatus st = hw_->status();
     for (uint8_t i = 0; i < kInputCount; ++i) {
         const int16_t gx = static_cast<int16_t>(65 + i * 42);
-        const bool liveBt = (i == 0 && !inputMuted_[0]);
-        const float lvlL  = liveBt ? liveLeftDb_  : kMeterFloorDb;
-        const float lvlR  = liveBt ? liveRightDb_ : kMeterFloorDb;
-        const float pkL   = liveBt ? peakLeftDb_  : kMeterFloorDb;
-        const float pkR   = liveBt ? peakRightDb_ : kMeterFloorDb;
+        const bool active = !inputMuted_[i] && (i == 0 || (i == 1 && st.analogJack));
+        const float lvlL  = active ? liveInLeftDb_[i]  : kMeterFloorDb;
+        const float lvlR  = active ? liveInRightDb_[i] : kMeterFloorDb;
+        const float pkL   = active ? peakInLeftDb_[i]  : kMeterFloorDb;
+        const float pkR   = active ? peakInRightDb_[i] : kMeterFloorDb;
 
         drawVerticalMeter(gx,      41, 10, 38, lvlL, pkL, COL_TRACK);
         drawVerticalMeter(gx + 12, 41, 10, 38, lvlR, pkR, COL_TRACK);
 
         g_sprite.setTextDatum(MC_DATUM);
-        g_sprite.setTextColor(liveBt ? COL_TEXT : COL_MUTED, COL_CARD);
+        g_sprite.setTextColor(active ? COL_TEXT : COL_MUTED, COL_CARD);
         g_sprite.drawString(kInputShortNames[i], gx + 11, 86, 1);
     }
 
@@ -1462,14 +1865,8 @@ void UiManager::drawHomeScreen() {
         g_sprite.drawString("VOL", 297, 34, 1);
     }
 
-    drawVerticalMeter(248, kHomeFaderY, 13, kHomeFaderH,
-                      masterMuted_ ? kMeterFloorDb : liveLeftDb_,
-                      masterMuted_ ? kMeterFloorDb : peakLeftDb_,
-                      COL_TRACK);
-    drawVerticalMeter(264, kHomeFaderY, 13, kHomeFaderH,
-                      masterMuted_ ? kMeterFloorDb : liveRightDb_,
-                      masterMuted_ ? kMeterFloorDb : peakRightDb_,
-                      COL_TRACK);
+    drawVerticalMeter(248, kHomeFaderY, 13, kHomeFaderH, liveLeftDb_, peakLeftDb_, COL_TRACK);
+    drawVerticalMeter(264, kHomeFaderY, 13, kHomeFaderH, liveRightDb_, peakRightDb_, COL_TRACK);
 
     const float volNorm = masterMuted_ ? 0.0f : dbToNorm01(masterVolDb_);
     // Default unselected cursor -> emerald outline; selected on press -> solid emerald
@@ -1553,10 +1950,11 @@ void UiManager::drawInputsScreen() {
                           muted ? COL_RED : COL_EMERALD,
                           volFocus, volEdit);
 
-        const float lvlL = (i == 0 && !muted) ? liveLeftDb_  : kMeterFloorDb;
-        const float lvlR = (i == 0 && !muted) ? liveRightDb_ : kMeterFloorDb;
-        const float pkL  = (i == 0 && !muted) ? peakLeftDb_  : kMeterFloorDb;
-        const float pkR  = (i == 0 && !muted) ? peakRightDb_ : kMeterFloorDb;
+        const bool liveCh = !muted && (i == 0 || (i == 1 && st.analogJack));
+        const float lvlL  = liveCh ? liveInLeftDb_[i]  : kMeterFloorDb;
+        const float lvlR  = liveCh ? liveInRightDb_[i] : kMeterFloorDb;
+        const float pkL   = liveCh ? peakInLeftDb_[i]  : kMeterFloorDb;
+        const float pkR   = liveCh ? peakInRightDb_[i] : kMeterFloorDb;
         drawVerticalMeter(static_cast<int16_t>(x + 39), 75, 11, 79, lvlL, pkL, COL_TRACK);
         drawVerticalMeter(static_cast<int16_t>(x + 53), 75, 11, 79, lvlR, pkR, COL_TRACK);
 
@@ -1806,8 +2204,9 @@ void UiManager::drawMetersScreen() {
     }
 
     // 4 Input pairs (x = 29..246) + clear 14 px separation & divider + OUT pair (x = 260..314)
+    const BoardStatus st = hw_->status();
     const char* labels[5] = {"BT", "ANA", "USB", "SPD", "OUT"};
-    const bool  live[5]   = {true, false, false, false, true};
+    const bool  live[5]   = {true, st.analogJack, false, false, true};
 
     g_sprite.drawFastVLine(253, 46, 184, COL_BORDER);
 
@@ -1825,10 +2224,14 @@ void UiManager::drawMetersScreen() {
         g_sprite.setTextColor((live[i] || isOut) ? COL_TEXT : COL_MUTED, COL_CARD);
         g_sprite.drawString(labels[i], x + w / 2, 50, 1);
 
-        const float lvlL = live[i] ? liveLeftDb_  : kMeterFloorDb;
-        const float lvlR = live[i] ? liveRightDb_ : kMeterFloorDb;
-        const float pkL  = live[i] ? peakLeftDb_  : kMeterFloorDb;
-        const float pkR  = live[i] ? peakRightDb_ : kMeterFloorDb;
+        const float lvlL = isOut ? liveLeftDb_
+                                 : (live[i] && !inputMuted_[i] ? liveInLeftDb_[i] : kMeterFloorDb);
+        const float lvlR = isOut ? liveRightDb_
+                                 : (live[i] && !inputMuted_[i] ? liveInRightDb_[i] : kMeterFloorDb);
+        const float pkL  = isOut ? peakLeftDb_
+                                 : (live[i] && !inputMuted_[i] ? peakInLeftDb_[i] : kMeterFloorDb);
+        const float pkR  = isOut ? peakRightDb_
+                                 : (live[i] && !inputMuted_[i] ? peakInRightDb_[i] : kMeterFloorDb);
 
         drawVerticalMeter(static_cast<int16_t>(x + mOffL), kMeterY, 16, kMeterH, lvlL, pkL, COL_TRACK);
         drawVerticalMeter(static_cast<int16_t>(x + mOffR), kMeterY, 16, kMeterH, lvlR, pkR, COL_TRACK);
@@ -1847,7 +2250,7 @@ void UiManager::drawMetersScreen() {
             g_sprite.drawString(pkBuf, x + w / 2, 221, 1);
         } else {
             g_sprite.setTextColor(COL_MUTED, COL_CARD);
-            g_sprite.drawString("PEND", x + w / 2, 221, 1);
+            g_sprite.drawString(i == 1 ? "OPEN" : "PEND", x + w / 2, 221, 1);
         }
     }
 }
@@ -1858,71 +2261,112 @@ void UiManager::drawSystemScreen() {
     const BoardStatus st = hw_->status();
     const uint32_t nowMs = millis();
 
-    // Side-by-Side 60 s Rolling CPU (CPU0 / CPU1) & RAM (INT SRAM / EXT PSRAM) Graphs
-    g_sprite.fillRoundRect(8, 42, 149, 104, 6, COL_CARD);
-    g_sprite.drawRoundRect(8, 42, 149, 104, 6, COL_BORDER);
+    // 1. Side-by-Side 60 s Rolling CPU (CPU0 / CPU1) & RAM (INT SRAM / EXT PSRAM) Graphs (y=42..114)
+    g_sprite.fillRoundRect(8, 42, 149, 72, 6, COL_CARD);
+    g_sprite.drawRoundRect(8, 42, 149, 72, 6, COL_BORDER);
 
     char c0Buf[14], c1Buf[14];
     snprintf(c0Buf, sizeof(c0Buf), "CPU0:%u%%", static_cast<unsigned>(cpu0Pct_));
     snprintf(c1Buf, sizeof(c1Buf), "CPU1:%u%%", static_cast<unsigned>(cpu1Pct_));
     g_sprite.setTextDatum(TL_DATUM);
     g_sprite.setTextColor(COL_CYAN, COL_CARD);
-    g_sprite.drawString(c0Buf, 14, 47, 1);
+    g_sprite.drawString(c0Buf, 14, 46, 1);
     g_sprite.setTextDatum(TR_DATUM);
     g_sprite.setTextColor(COL_EMERALD, COL_CARD);
-    g_sprite.drawString(c1Buf, 151, 47, 1);
+    g_sprite.drawString(c1Buf, 151, 46, 1);
 
-    drawSparklineGraph(14, 59, 137, 81,
+    drawSparklineGraph(14, 57, 137, 52,
                        cpu1Hist_, COL_EMERALD, COL_EMERALD_DIM,
                        cpu0Hist_, COL_CYAN);
 
-    // Shared INT SRAM + EXT PSRAM graph
-    g_sprite.fillRoundRect(163, 42, 149, 104, 6, COL_CARD);
-    g_sprite.drawRoundRect(163, 42, 149, 104, 6, COL_BORDER);
+    g_sprite.fillRoundRect(163, 42, 149, 72, 6, COL_CARD);
+    g_sprite.drawRoundRect(163, 42, 149, 72, 6, COL_BORDER);
 
     char srBuf[16], psBuf[16];
     snprintf(srBuf, sizeof(srBuf), "INT SRAM:%u%%", static_cast<unsigned>(sramUsedPct_));
     snprintf(psBuf, sizeof(psBuf), "EXT PSRAM:%u%%", static_cast<unsigned>(psramUsedPct_));
     g_sprite.setTextDatum(TL_DATUM);
     g_sprite.setTextColor(COL_AMBER, COL_CARD);
-    g_sprite.drawString(srBuf, 166, 47, 1);
+    g_sprite.drawString(srBuf, 166, 46, 1);
     g_sprite.setTextDatum(TR_DATUM);
     g_sprite.setTextColor(COL_CYAN, COL_CARD);
-    g_sprite.drawString(psBuf, 309, 47, 1);
+    g_sprite.drawString(psBuf, 309, 46, 1);
 
-    drawSparklineGraph(169, 59, 137, 81,
+    drawSparklineGraph(169, 57, 137, 52,
                        sramHist_, COL_AMBER, COL_AMBER_DIM,
                        psramHist_, COL_CYAN);
 
-    // LCD Backlight Control: unselected focus -> emerald outline; selected/editing -> solid emerald fill
+    // 2. LCD Backlight Control (y=118..152)
     const bool blFocused = (focusIdx_ == 1);
-    const uint16_t blBg  = editingBacklight_ ? COL_EMERALD : COL_CARD;
-    const uint16_t blFg  = editingBacklight_ ? COL_DARK_TEXT : (blFocused ? COL_EMERALD : COL_TEXT);
-    g_sprite.fillRoundRect(8, 152, 304, 38, 6, blBg);
-    if (!editingBacklight_) {
-        g_sprite.drawRoundRect(8, 152, 304, 38, 6, blFocused ? COL_EMERALD : COL_BORDER);
+    const bool blEditing = (sysEditTarget_ == SysEditTarget::Backlight);
+    const uint16_t blBg  = blEditing ? COL_EMERALD : COL_CARD;
+    const uint16_t blFg  = blEditing ? COL_DARK_TEXT : (blFocused ? COL_EMERALD : COL_TEXT);
+    g_sprite.fillRoundRect(8, 118, 304, 34, 6, blBg);
+    if (!blEditing) {
+        g_sprite.drawRoundRect(8, 118, 304, 34, 6, blFocused ? COL_EMERALD : COL_BORDER);
         if (blFocused) {
-            g_sprite.drawRoundRect(9, 153, 302, 36, 5, COL_EMERALD);
+            g_sprite.drawRoundRect(9, 119, 302, 32, 5, COL_EMERALD);
         }
     }
 
     g_sprite.setTextDatum(TL_DATUM);
     g_sprite.setTextColor(blFg, blBg);
-    g_sprite.drawString(editingBacklight_ ? "LCD Backlight (Turn to adjust)" : "LCD Backlight (32 kHz PWM)",
-                        16, 157, 1);
+    g_sprite.drawString(blEditing ? "LCD Backlight (Turn to adjust)" : "LCD Backlight (32 kHz PWM)",
+                        16, 122, 1);
 
     char blStr[8];
     snprintf(blStr, sizeof(blStr), "%u%%", static_cast<unsigned>(backlightPct_));
     g_sprite.setTextDatum(TR_DATUM);
-    g_sprite.setTextColor(editingBacklight_ ? COL_DARK_TEXT : COL_EMERALD, blBg);
-    g_sprite.drawString(blStr, 304, 157, 1);
+    g_sprite.setTextColor(blEditing ? COL_DARK_TEXT : COL_EMERALD, blBg);
+    g_sprite.drawString(blStr, 304, 122, 1);
 
-    drawHorizontalSlider(16, 173, 288, 9, static_cast<float>(backlightPct_) / 100.0f,
-                         editingBacklight_ ? COL_TEXT : COL_EMERALD,
-                         blFocused, editingBacklight_);
+    drawHorizontalSlider(16, 137, 288, 9, static_cast<float>(backlightPct_) / 100.0f,
+                         blEditing ? COL_TEXT : COL_EMERALD,
+                         blFocused, blEditing);
 
-    // Bottom Action Row: AMP RESET (brief green flash on press) + Wi-Fi IP Address & Uptime Box
-    const bool rstFocused = (focusIdx_ == 2);
+    // 3. Configurable Audio-Detect Amp Timers Row (y=156..192)
+    auto drawTimerCard = [&](const Rect& r, const char* label, const char* valStr,
+                             bool focused, bool editing) {
+        const uint16_t bg     = editing ? COL_EMERALD : COL_CARD;
+        const uint16_t lblCol = editing ? COL_DARK_TEXT : (focused ? COL_EMERALD : COL_MUTED);
+        const uint16_t valCol = editing ? COL_DARK_TEXT : COL_TEXT;
+        const uint16_t btnBg  = editing ? COL_BG : COL_TRACK;
+        const uint16_t btnFg  = editing ? COL_TEXT : COL_TEXT;
+        const uint16_t btnBrd = editing ? COL_BG : COL_BORDER;
+
+        g_sprite.fillRoundRect(r.x, r.y, r.w, r.h, 6, bg);
+        if (!editing) {
+            g_sprite.drawRoundRect(r.x, r.y, r.w, r.h, 6, focused ? COL_EMERALD : COL_BORDER);
+            if (focused) {
+                g_sprite.drawRoundRect(r.x + 1, r.y + 1, r.w - 2, r.h - 2, 5, COL_EMERALD);
+            }
+        }
+
+        g_sprite.setTextDatum(TL_DATUM);
+        g_sprite.setTextColor(lblCol, bg);
+        g_sprite.drawString(label, r.x + 6, r.y + 4, 1);
+
+        drawStatusPill(static_cast<int16_t>(r.x + 6), static_cast<int16_t>(r.y + 15), 26, 16,
+                       "-", btnBg, btnFg, btnBrd);
+        drawStatusPill(static_cast<int16_t>(r.x + r.w - 32), static_cast<int16_t>(r.y + 15), 26, 16,
+                       "+", btnBg, btnFg, btnBrd);
+
+        g_sprite.setTextDatum(MC_DATUM);
+        g_sprite.setTextColor(valCol, bg);
+        g_sprite.drawString(valStr, static_cast<int16_t>(r.x + r.w / 2), static_cast<int16_t>(r.y + 23), 2);
+    };
+
+    char onValBuf[16], offValBuf[16];
+    formatAmpOnDelay(hw_->ampOnDelayMs(), onValBuf, sizeof(onValBuf));
+    formatAmpOffDelay(hw_->ampOffDelaySec(), offValBuf, sizeof(offValBuf));
+
+    drawTimerCard(kSysAmpOnCardRect, "AMP ON DELAY", onValBuf,
+                  focusIdx_ == 2, sysEditTarget_ == SysEditTarget::AmpOnDelay);
+    drawTimerCard(kSysAmpOffCardRect, "AMP OFF DELAY", offValBuf,
+                  focusIdx_ == 3, sysEditTarget_ == SysEditTarget::AmpOffDelay);
+
+    // 4. Bottom Action Row (y=196..234): AMP RESET + Wi-Fi IP Address & Uptime Box
+    const bool rstFocused = (focusIdx_ == 4);
     const bool rstFlash   = st.ampResetActive ||
                             (ampResetFlashUntilMs_ != 0u &&
                              static_cast<int32_t>(nowMs - ampResetFlashUntilMs_) < 0);
@@ -1951,7 +2395,7 @@ void UiManager::drawSystemScreen() {
                         kSysAmpResetRect.x + kSysAmpResetRect.w / 2,
                         kSysAmpResetRect.y + 29, 1);
 
-    // Wi-Fi IP Address & Uptime box (moved from header; PSRAM now shared with SRAM graph)
+    // Wi-Fi IP Address & Uptime box
     g_sprite.fillRoundRect(163, 196, 149, 38, 6, COL_CARD);
     g_sprite.drawRoundRect(163, 196, 149, 38, 6, COL_BORDER);
     const uint32_t upSec = nowMs / 1000u;
@@ -1959,12 +2403,227 @@ void UiManager::drawSystemScreen() {
     snprintf(upBuf, sizeof(upBuf), "Up %02lu:%02lu - %s",
              static_cast<unsigned long>(upSec / 60u),
              static_cast<unsigned long>(upSec % 60u),
-             "WiFi Pend");
+             st.audioDetected ? "Audio ON" : "No Audio");
     g_sprite.setTextDatum(MC_DATUM);
     g_sprite.setTextColor(COL_CYAN, COL_CARD);
     g_sprite.drawString("IP: WiFi Pending", 237, 209, 1);
-    g_sprite.setTextColor(COL_MUTED, COL_CARD);
+    g_sprite.setTextColor(st.audioDetected ? COL_EMERALD : COL_MUTED, COL_CARD);
     g_sprite.drawString(upBuf, 237, 223, 1);
+}
+
+void UiManager::snapshotDrawnMeters() {
+    const BoardStatus st = hw_->status();
+    for (uint8_t i = 0; i < kInputCount; ++i) {
+        const bool active = !inputMuted_[i] && (i == 0 || (i == 1 && st.analogJack));
+        drawnInLeftDb_[i]  = active ? liveInLeftDb_[i]  : kMeterFloorDb;
+        drawnInRightDb_[i] = active ? liveInRightDb_[i] : kMeterFloorDb;
+        drawnInPkL_[i]     = active ? peakInLeftDb_[i]  : kMeterFloorDb;
+        drawnInPkR_[i]     = active ? peakInRightDb_[i] : kMeterFloorDb;
+    }
+    drawnOutLeftDb_  = liveLeftDb_;
+    drawnOutRightDb_ = liveRightDb_;
+    drawnOutPkL_     = peakLeftDb_;
+    drawnOutPkR_     = peakRightDb_;
+}
+
+void UiManager::renderHomeLiveRegions() {
+    const BoardStatus st = hw_->status();
+
+    // 1. 4 Input mini VU meter pairs (only push pairs whose level/peak changed)
+    for (uint8_t i = 0; i < kInputCount; ++i) {
+        const bool active = !inputMuted_[i] && (i == 0 || (i == 1 && st.analogJack));
+        const float lvlL  = active ? liveInLeftDb_[i]  : kMeterFloorDb;
+        const float lvlR  = active ? liveInRightDb_[i] : kMeterFloorDb;
+        const float pkL   = active ? peakInLeftDb_[i]  : kMeterFloorDb;
+        const float pkR   = active ? peakInRightDb_[i] : kMeterFloorDb;
+
+        if (meterPairChanged(lvlL, lvlR, pkL, pkR,
+                             drawnInLeftDb_[i], drawnInRightDb_[i], drawnInPkL_[i], drawnInPkR_[i])) {
+            const int16_t gx = static_cast<int16_t>(65 + i * 42);
+            drawVerticalMeter(gx,      41, 10, 38, lvlL, pkL, COL_TRACK);
+            drawVerticalMeter(gx + 12, 41, 10, 38, lvlR, pkR, COL_TRACK);
+            pushSpriteRegion(gx, 41, 22, 38);
+            drawnInLeftDb_[i]  = lvlL;
+            drawnInRightDb_[i] = lvlR;
+            drawnInPkL_[i]     = pkL;
+            drawnInPkR_[i]     = pkR;
+        }
+    }
+
+    // 2. Output L/R VU meters (post-volume)
+    if (meterPairChanged(liveLeftDb_, liveRightDb_, peakLeftDb_, peakRightDb_,
+                         drawnOutLeftDb_, drawnOutRightDb_, drawnOutPkL_, drawnOutPkR_)) {
+        drawVerticalMeter(248, kHomeFaderY, 13, kHomeFaderH, liveLeftDb_,  peakLeftDb_,  COL_TRACK);
+        drawVerticalMeter(264, kHomeFaderY, 13, kHomeFaderH, liveRightDb_, peakRightDb_, COL_TRACK);
+        pushSpriteRegion(248, kHomeFaderY, 29, kHomeFaderH);
+        drawnOutLeftDb_  = liveLeftDb_;
+        drawnOutRightDb_ = liveRightDb_;
+        drawnOutPkL_     = peakLeftDb_;
+        drawnOutPkR_     = peakRightDb_;
+    }
+
+    // 3. Mini FFT plot region (ready for live 64-bin FFT updates without full-screen push)
+    if (fftDirty_) {
+        fftDirty_ = false;
+        pushSpriteRegion(62, 119, 166, 97);
+    }
+}
+
+void UiManager::renderInputsLiveRegions() {
+    const BoardStatus st = hw_->status();
+
+    for (uint8_t i = 0; i < kInputCount; ++i) {
+        const bool active = !inputMuted_[i] && (i == 0 || (i == 1 && st.analogJack));
+        const float lvlL  = active ? liveInLeftDb_[i]  : kMeterFloorDb;
+        const float lvlR  = active ? liveInRightDb_[i] : kMeterFloorDb;
+        const float pkL   = active ? peakInLeftDb_[i]  : kMeterFloorDb;
+        const float pkR   = active ? peakInRightDb_[i] : kMeterFloorDb;
+
+        if (meterPairChanged(lvlL, lvlR, pkL, pkR,
+                             drawnInLeftDb_[i], drawnInRightDb_[i], drawnInPkL_[i], drawnInPkR_[i])) {
+            const int16_t x = static_cast<int16_t>(8 + i * 77);
+            drawVerticalMeter(static_cast<int16_t>(x + 39), 75, 11, 79, lvlL, pkL, COL_TRACK);
+            drawVerticalMeter(static_cast<int16_t>(x + 53), 75, 11, 79, lvlR, pkR, COL_TRACK);
+            pushSpriteRegion(static_cast<int16_t>(x + 39), 75, 25, 79);
+            drawnInLeftDb_[i]  = lvlL;
+            drawnInRightDb_[i] = lvlR;
+            drawnInPkL_[i]     = pkL;
+            drawnInPkR_[i]     = pkR;
+        }
+    }
+}
+
+void UiManager::renderMetersLiveRegions() {
+    const BoardStatus st = hw_->status();
+    constexpr int16_t kMeterY = 58;
+    constexpr int16_t kMeterH = 136;
+    const bool live[5] = {true, st.analogJack, false, false, true};
+
+    for (uint8_t i = 0; i < 5; ++i) {
+        if (!live[i]) continue;
+        const bool isOut  = (i == 4);
+        const float lvlL  = isOut ? liveLeftDb_  : (!inputMuted_[i] ? liveInLeftDb_[i]  : kMeterFloorDb);
+        const float lvlR  = isOut ? liveRightDb_ : (!inputMuted_[i] ? liveInRightDb_[i] : kMeterFloorDb);
+        const float pkL   = isOut ? peakLeftDb_  : (!inputMuted_[i] ? peakInLeftDb_[i]  : kMeterFloorDb);
+        const float pkR   = isOut ? peakRightDb_ : (!inputMuted_[i] ? peakInRightDb_[i] : kMeterFloorDb);
+
+        const float prevL   = isOut ? drawnOutLeftDb_  : drawnInLeftDb_[i];
+        const float prevR   = isOut ? drawnOutRightDb_ : drawnInRightDb_[i];
+        const float prevPkL = isOut ? drawnOutPkL_     : drawnInPkL_[i];
+        const float prevPkR = isOut ? drawnOutPkR_     : drawnInPkR_[i];
+
+        if (!meterPairChanged(lvlL, lvlR, pkL, pkR, prevL, prevR, prevPkL, prevPkR)) {
+            continue;
+        }
+
+        const int16_t x     = isOut ? 260 : static_cast<int16_t>(29 + i * 55);
+        const int16_t w     = isOut ? 54  : 52;
+        const int16_t mOffL = isOut ? 9   : 8;
+        const int16_t mOffR = isOut ? 29  : 28;
+
+        drawVerticalMeter(static_cast<int16_t>(x + mOffL), kMeterY, 16, kMeterH, lvlL, pkL, COL_TRACK);
+        drawVerticalMeter(static_cast<int16_t>(x + mOffR), kMeterY, 16, kMeterH, lvlR, pkR, COL_TRACK);
+        pushSpriteRegion(static_cast<int16_t>(x + mOffL), kMeterY, 36, kMeterH);
+
+        // Update peak dB readout pill text only when peak readout changes
+        const float pk = fmaxf(pkL, pkR);
+        char pkBuf[10];
+        if (pk <= kMeterFloorDb + 0.5f) snprintf(pkBuf, sizeof(pkBuf), "-inf");
+        else                            snprintf(pkBuf, sizeof(pkBuf), "%.0fdB", pk);
+        g_sprite.fillRect(static_cast<int16_t>(x + 4), 215, static_cast<int16_t>(w - 8), 12, COL_CARD);
+        g_sprite.setTextDatum(MC_DATUM);
+        g_sprite.setTextColor(pk > -6.0f ? COL_RED : COL_TEXT, COL_CARD);
+        g_sprite.drawString(pkBuf, x + w / 2, 221, 1);
+        pushSpriteRegion(static_cast<int16_t>(x + 4), 215, static_cast<int16_t>(w - 8), 12);
+
+        if (isOut) {
+            drawnOutLeftDb_  = lvlL;
+            drawnOutRightDb_ = lvlR;
+            drawnOutPkL_     = pkL;
+            drawnOutPkR_     = pkR;
+        } else {
+            drawnInLeftDb_[i]  = lvlL;
+            drawnInRightDb_[i] = lvlR;
+            drawnInPkL_[i]     = pkL;
+            drawnInPkR_[i]     = pkR;
+        }
+    }
+}
+
+void UiManager::renderSystemLiveRegions() {
+    if (!sysLiveDirty_) return;
+    sysLiveDirty_ = false;
+
+    const BoardStatus st = hw_->status();
+    const uint32_t nowMs = millis();
+
+    // 1. CPU sparkline header + graph
+    g_sprite.fillRect(12, 45, 141, 12, COL_CARD);
+    char c0Buf[14], c1Buf[14];
+    snprintf(c0Buf, sizeof(c0Buf), "CPU0:%u%%", static_cast<unsigned>(cpu0Pct_));
+    snprintf(c1Buf, sizeof(c1Buf), "CPU1:%u%%", static_cast<unsigned>(cpu1Pct_));
+    g_sprite.setTextDatum(TL_DATUM);
+    g_sprite.setTextColor(COL_CYAN, COL_CARD);
+    g_sprite.drawString(c0Buf, 14, 46, 1);
+    g_sprite.setTextDatum(TR_DATUM);
+    g_sprite.setTextColor(COL_EMERALD, COL_CARD);
+    g_sprite.drawString(c1Buf, 151, 46, 1);
+    drawSparklineGraph(14, 57, 137, 52,
+                       cpu1Hist_, COL_EMERALD, COL_EMERALD_DIM,
+                       cpu0Hist_, COL_CYAN);
+    pushSpriteRegion(12, 45, 141, 65);
+
+    // 2. RAM sparkline header + graph
+    g_sprite.fillRect(165, 45, 145, 12, COL_CARD);
+    char srBuf[16], psBuf[16];
+    snprintf(srBuf, sizeof(srBuf), "INT SRAM:%u%%", static_cast<unsigned>(sramUsedPct_));
+    snprintf(psBuf, sizeof(psBuf), "EXT PSRAM:%u%%", static_cast<unsigned>(psramUsedPct_));
+    g_sprite.setTextDatum(TL_DATUM);
+    g_sprite.setTextColor(COL_AMBER, COL_CARD);
+    g_sprite.drawString(srBuf, 166, 46, 1);
+    g_sprite.setTextDatum(TR_DATUM);
+    g_sprite.setTextColor(COL_CYAN, COL_CARD);
+    g_sprite.drawString(psBuf, 309, 46, 1);
+    drawSparklineGraph(169, 57, 137, 52,
+                       sramHist_, COL_AMBER, COL_AMBER_DIM,
+                       psramHist_, COL_CYAN);
+    pushSpriteRegion(165, 45, 145, 65);
+
+    // 3. Uptime / audio status line
+    const uint32_t upSec = nowMs / 1000u;
+    char upBuf[32];
+    snprintf(upBuf, sizeof(upBuf), "Up %02lu:%02lu - %s",
+             static_cast<unsigned long>(upSec / 60u),
+             static_cast<unsigned long>(upSec % 60u),
+             st.audioDetected ? "Audio ON" : "No Audio");
+    g_sprite.fillRect(167, 217, 141, 13, COL_CARD);
+    g_sprite.setTextDatum(MC_DATUM);
+    g_sprite.setTextColor(st.audioDetected ? COL_EMERALD : COL_MUTED, COL_CARD);
+    g_sprite.drawString(upBuf, 237, 223, 1);
+    pushSpriteRegion(167, 217, 141, 13);
+}
+
+void UiManager::renderLiveRegions() {
+    if (!spriteReady_) return;
+
+    switch (screen_) {
+        case Screen::Home:      renderHomeLiveRegions();   break;
+        case Screen::Inputs:    renderInputsLiveRegions(); break;
+        case Screen::Meters:    renderMetersLiveRegions(); break;
+        case Screen::System:    renderSystemLiveRegions(); break;
+        case Screen::Spectrum:
+            if (fftDirty_) {
+                fftDirty_ = false;
+                pushSpriteRegion(14, 76, 292, 140);
+            }
+            break;
+        case Screen::Equalizer:
+            if (fftDirty_ && eqFftOverlay_) {
+                fftDirty_ = false;
+                pushSpriteRegion(14, 48, 292, 82);
+            }
+            break;
+    }
 }
 
 void UiManager::render() {
@@ -1982,4 +2641,5 @@ void UiManager::render() {
     }
 
     g_sprite.pushSprite(0, 0);
+    snapshotDrawnMeters();
 }

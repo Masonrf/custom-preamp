@@ -46,6 +46,7 @@
       </div>
       <div class="flex flex-wrap items-center gap-1.5 text-xs">
         <button id="btnMute" class="px-2.5 py-1 rounded-md border border-[var(--border)] hover:opacity-90">Mute</button>
+        <button id="btnAmpOff" class="px-2.5 py-1 rounded-md border border-[var(--border)] hover:opacity-90">Amp: ON</button>
         <button id="btnFault" class="px-2.5 py-1 rounded-md border border-[var(--border)] hover:opacity-90">Amp Fault</button>
         <button id="btnClip" class="px-2.5 py-1 rounded-md border border-[var(--border)] hover:opacity-90">Clip/OTW</button>
         <button id="btnCodecErr" class="px-2.5 py-1 rounded-md border border-[var(--border)] hover:opacity-90">Codec Err</button>
@@ -164,10 +165,11 @@ const SCREENS = [
   },
   {
     id: 'system', label: 'System / Status',
-    desc: '60-second rolling CPU (CPU0 / CPU1) and RAM (INT SRAM / EXT PSRAM) sparkline graphs, LCD backlight slider, AMP RESET button, and Wi-Fi IP / uptime box.',
+    desc: '60-second rolling CPU (CPU0 / CPU1) and RAM (INT SRAM / EXT PSRAM) sparkline graphs, LCD backlight slider, configurable AMP ON / AMP OFF audio-detection delays, AMP RESET button, and Wi-Fi IP / uptime box.',
     bullets: [
-      'Turn across < Back, LCD Backlight, and AMP RESET (focused control fills solid emerald).',
-      'Pressing AMP RESET flashes bright green ("RESET SENT") briefly to confirm the button press.'
+      'Turn across < Back, LCD Backlight, AMP ON DELAY, AMP OFF DELAY, and AMP RESET (focused control shows an emerald outline; pressing enters solid emerald edit mode).',
+      'Use − / + touch buttons or press + turn to adjust AMP ON (0.0–10.0 s) and AMP OFF (10 s–60 min, Never).',
+      'Pressing AMP RESET flashes bright green ("RESET SENT") briefly and brings the amplifier ON.'
     ]
   }
 ];
@@ -211,11 +213,14 @@ const state = {
   eqBand: 2,
   fftSource: 4,
   ampFault: false,
+  ampInReset: false,
   ampClip: false,
   codecErr: false,
   wifiConnected: true,
   analogJack: true,
   backlight: 65,
+  ampOnDelayMs: 500,
+  ampOffDelaySec: 300,
   homeVolSelected: false, // Default: cursor on Volume slider (7), NOT selected
   focusIdx: 7,
   // 2-level Mixer state
@@ -228,7 +233,7 @@ const state = {
   eqEditTarget: 'none', // 'none'|'type'|'freq'|'gain'|'q'
   eqActiveParam: 1,     // 0=Freq, 1=Gain, 2=Q
   // System state
-  editingBacklight: false,
+  sysEditTarget: 'none', // 'none'|'bl'|'ampOn'|'ampOff'
   ampResetFlashUntil: 0,
   knobAngle: 0,
   homeEqOverlay: false,
@@ -256,6 +261,44 @@ function addHit(canvas, rect, action, onDrag) {
   let list = hitMaps.get(canvas);
   if (!list) { list = []; hitMaps.set(canvas, list); }
   list.push({ ...rect, action, onDrag });
+}
+
+const AMP_ON_STEPS_MS = [
+  0, 100, 200, 300, 400, 500, 600, 700, 800, 900, 1000,
+  1500, 2000, 2500, 3000, 3500, 4000, 4500, 5000,
+  6000, 7000, 8000, 9000, 10000
+];
+const AMP_OFF_STEPS_SEC = [
+  10, 15, 20, 30, 45, 60, 120, 180, 300, 600, 900, 1200, 1800, 2700, 3600, 0
+];
+
+function fmtAmpOnDelay(ms) { return `${(ms / 1000).toFixed(1)} s`; }
+function fmtAmpOffDelay(sec) {
+  if (sec === 0) return 'Never';
+  if (sec < 60) return `${sec} s`;
+  if (sec % 60 === 0) return `${sec / 60} min`;
+  return `${Math.floor(sec / 60)}m${String(sec % 60).padStart(2, '0')}s`;
+}
+function stepAmpOnDelay(steps) {
+  let best = 0, diff = Infinity;
+  AMP_ON_STEPS_MS.forEach((v, i) => { const d = Math.abs(v - state.ampOnDelayMs); if (d < diff) { diff = d; best = i; } });
+  const next = Math.max(0, Math.min(AMP_ON_STEPS_MS.length - 1, best + steps));
+  state.ampOnDelayMs = AMP_ON_STEPS_MS[next];
+  syncUI();
+}
+function stepAmpOffDelay(steps) {
+  let best = AMP_OFF_STEPS_SEC.length - 1;
+  if (state.ampOffDelaySec !== 0) {
+    let diff = Infinity;
+    for (let i = 0; i < AMP_OFF_STEPS_SEC.length - 1; i++) {
+      const d = Math.abs(AMP_OFF_STEPS_SEC[i] - state.ampOffDelaySec);
+      if (d < diff) { diff = d; best = i; }
+    }
+  }
+  const next = Math.max(0, Math.min(AMP_OFF_STEPS_SEC.length - 1, best + steps));
+  state.ampOffDelaySec = AMP_OFF_STEPS_SEC[next];
+  if (state.ampOffDelaySec === 0) state.ampInReset = false;
+  syncUI();
 }
 
 function fmtPan(pan) {
@@ -523,22 +566,24 @@ function drawEqCurvePath(ctx, gx, gy, gw, gh, showDots, overlayOnly) {
 
 function drawStatusBadges(ctx, xRight, y) {
   const dacX = xRight - 67;
-  pill(ctx, dacX, y, 67, 14, state.codecErr ? 'CODEC ERR!' : 'CODEC ERR',
+  pill(ctx, dacX, y, 67, 14, state.codecErr ? 'CODEC ERR!' : 'CODEC OKAY',
        state.codecErr ? P.red : P.card, state.codecErr ? '#fff' : P.emerald,
        state.codecErr ? P.red : P.border, 'bold 7px ui-monospace, monospace');
 
   const clipX = dacX - 88;
-  pill(ctx, clipX, y, 85, 14, state.ampClip ? 'AMP CLIP/OTW!' : 'AMP CLIP/OTW',
+  pill(ctx, clipX, y, 85, 14, state.ampClip ? 'AMP CLIP/OTW!' : 'AMP OKAY',
        state.ampClip ? P.amber : P.card, state.ampClip ? P.darkText : P.emerald,
        state.ampClip ? P.amber : P.border, 'bold 7px ui-monospace, monospace');
 
   const ampX = clipX - 71;
-  const flash = performance.now() < state.ampResetFlashUntil;
-  let t = state.ampFault ? 'AMP FAULT!' : 'AMP FAULT';
-  let bg = state.ampFault ? P.red : P.card;
-  let fg = state.ampFault ? '#fff' : P.emerald;
-  let brd = state.ampFault ? P.red : P.border;
-  if (flash) { t = 'AMP RST'; bg = P.greenFlash; fg = P.darkText; brd = P.greenFlash; }
+  let t, bg, fg, brd;
+  if (state.ampFault) {
+    t = 'AMP FAULT!'; bg = P.red; fg = '#fff'; brd = P.red;
+  } else if (state.ampInReset) {
+    t = 'AMP OFF'; bg = P.card; fg = P.emerald; brd = P.border;
+  } else {
+    t = 'AMP ON'; bg = P.emerald; fg = P.darkText; brd = P.emerald;
+  }
   pill(ctx, ampX, y, 68, 14, t, bg, fg, brd, 'bold 7px ui-monospace, monospace');
 }
 
@@ -549,10 +594,10 @@ function drawSubHeader(ctx, canvas, title, backFocused, rightExtra = null) {
   drawStatusBadges(ctx, 317, 2);
   ctx.fillStyle = P.track; ctx.fillRect(0, 18, 320, 1);
 
-  // Row 2 (y=19..38): < Back + Page Title
+  // Row 2 (y=19..38): < Back + Page Title (touch target extends to top-left bezel)
   fillRR(ctx, 4, 20, 48, 17, 4, P.card, backFocused ? P.emerald : P.border, backFocused ? 1.8 : 1);
   txt(ctx, '‹ Back', 28, 28.5, 'bold 9.5px sans-serif', backFocused ? P.emerald : P.text, 'center');
-  addHit(canvas, { x: 2, y: 18, w: 54, h: 22 }, () => { goHome(); });
+  addHit(canvas, { x: 0, y: 0, w: 68, h: 41 }, () => { goHome(); });
 
   txt(ctx, title, 58, 28.5, 'bold 11px sans-serif', P.text, 'left');
   if (rightExtra) rightExtra();
@@ -691,8 +736,8 @@ function drawHome(ctx, canvas, interactive) {
       state.focusIdx = 7; state.homeVolSelected = false;
       syncUI();
     };
-    addHit(canvas, { x: 282, y: fy - 6, w: 34, h: fh + 14 }, vDrag, vDrag);
-    addHit(canvas, { x: 244, y: 209, w: 66, h: 22 }, () => { state.muted = !state.muted; syncUI(); });
+    addHit(canvas, { x: 282, y: 38, w: 38, h: 166 }, vDrag, vDrag);
+    addHit(canvas, { x: 240, y: 206, w: 76, h: 32 }, () => { state.muted = !state.muted; syncUI(); });
   }
 }
 
@@ -737,7 +782,7 @@ function drawInputs(ctx, canvas, interactive) {
     txt(ctx, inp.muted ? 'MUTED' : 'MUTE', x + 36, 214.5, 'bold 7.5px ui-monospace, monospace', mFg, 'center');
 
     if (interactive) {
-      addHit(canvas, { x, y: 42, w: 72, h: 26 }, () => {
+      addHit(canvas, { x, y: 42, w: 72, h: 29 }, () => {
         state.focusIdx = i + 1;
         state.inputBoxActive = (state.inputBoxActive === i) ? -1 : i;
         state.inputSubFocus = 0; state.inputEditTarget = 'none'; syncUI();
@@ -750,14 +795,14 @@ function drawInputs(ctx, canvas, interactive) {
       };
       addHit(canvas, { x: x + 2, y: 71, w: 34, h: 87 }, fDrag, fDrag);
       const pDrag = (lx) => {
-        const nv = Math.max(0, Math.min(1, (lx - (x + 8)) / 56));
+        const nv = Math.max(0, Math.min(1, (lx - (x + 11)) / 50));
         let pan = Math.round((nv * 2 - 1) * 100);
         if (pan > -8 && pan < 8) pan = 0;
         inp.pan = pan;
         state.focusIdx = i + 1; state.inputBoxActive = i; state.inputSubFocus = 1; state.inputEditTarget = 'none'; syncUI();
       };
-      addHit(canvas, { x: x + 4, y: 170, w: 64, h: 28 }, pDrag, pDrag);
-      addHit(canvas, { x: x + 5, y: 202, w: 62, h: 26 }, () => {
+      addHit(canvas, { x: x + 2, y: 168, w: 68, h: 30 }, pDrag, pDrag);
+      addHit(canvas, { x: x + 2, y: 200, w: 68, h: 32 }, () => {
         inp.muted = !inp.muted; state.focusIdx = i + 1; state.inputBoxActive = i; state.inputSubFocus = 2; state.inputEditTarget = 'none'; syncUI();
       });
     }
@@ -793,8 +838,8 @@ function drawEqualizer(ctx, canvas, interactive) {
   fillRR(ctx, 256, 45, 52, 15, 3, P.bg, bypFoc ? P.emerald : P.border, bypFoc ? 1.8 : 1);
   txt(ctx, state.eqOn ? 'EQ ON' : 'EQ OFF', 282, 53, 'bold 7.5px ui-monospace, monospace', state.eqOn ? P.orange : P.text, 'center');
   if (interactive) {
-    addHit(canvas, { x: 199, y: 44, w: 54, h: 18 }, () => { state.eqFftOverlay = !state.eqFftOverlay; state.eqInBandBox = false; state.focusIdx = 1; syncUI(); });
-    addHit(canvas, { x: 255, y: 44, w: 54, h: 18 }, () => { state.eqOn = !state.eqOn; state.eqInBandBox = false; state.focusIdx = 2; syncUI(); });
+    addHit(canvas, { x: 196, y: 40, w: 58, h: 28 }, () => { state.eqFftOverlay = !state.eqFftOverlay; state.eqInBandBox = false; state.focusIdx = 1; syncUI(); });
+    addHit(canvas, { x: 254, y: 40, w: 60, h: 28 }, () => { state.eqOn = !state.eqOn; state.eqInBandBox = false; state.focusIdx = 2; syncUI(); });
   }
 
   const pre = maxEqBoost();
@@ -811,7 +856,7 @@ function drawEqualizer(ctx, canvas, interactive) {
     fillRR(ctx, bx, 144, 28, 27, 4, bg, brd, isOutline ? 1.8 : 1);
     txt(ctx, `${i + 1}`, bx + 14, 153, 'bold 9px ui-monospace, monospace', isEntered ? P.darkText : (isOutline ? P.emerald : P.text), 'center');
     txt(ctx, b.f, bx + 14, 164, '6.5px ui-monospace, monospace', isEntered ? P.darkText : (isOutline ? P.text : P.muted), 'center');
-    if (interactive) addHit(canvas, { x: bx, y: 142, w: 30, h: 30 }, () => { state.eqBand = i; state.eqInBandBox = false; state.eqEditTarget = 'none'; state.focusIdx = 3 + i; syncUI(); });
+    if (interactive) addHit(canvas, { x: bx - 1, y: 140, w: 30, h: 35 }, () => { state.eqBand = i; state.eqInBandBox = false; state.eqEditTarget = 'none'; state.focusIdx = 3 + i; syncUI(); });
   });
 
   // Band Params Box: keep emerald outline & solid BAND badge while selected
@@ -822,14 +867,14 @@ function drawEqualizer(ctx, canvas, interactive) {
     fillRR(ctx, 13, 180, 48, 17, 3, P.emerald);
   }
   txt(ctx, `BAND ${state.eqBand + 1}`, 37, 189, 'bold 8.5px ui-monospace, monospace', state.eqInBandBox ? P.darkText : P.text, 'center');
-  if (interactive) addHit(canvas, { x: 12, y: 179, w: 50, h: 19 }, () => { if (state.eqInBandBox) { state.eqInBandBox = false; state.eqEditTarget = 'none'; state.focusIdx = 3 + state.eqBand; syncUI(); } });
+  if (interactive) addHit(canvas, { x: 8, y: 176, w: 55, h: 24 }, () => { if (state.eqInBandBox) { state.eqInBandBox = false; state.eqEditTarget = 'none'; state.focusIdx = 3 + state.eqBand; syncUI(); } });
 
   const typeFoc  = state.eqInBandBox && state.eqSubFocus === 0;
   const typeEdit = state.eqInBandBox && state.eqEditTarget === 'type';
   fillRR(ctx, 64, 180, 118, 17, 3, typeEdit ? P.emerald : P.track, (typeEdit || typeFoc) ? P.emerald : P.border, typeFoc ? 1.8 : 1);
   txt(ctx, `TYPE: ${b.type}`, 123, 189, 'bold 7.5px ui-monospace, monospace', typeEdit ? P.darkText : (typeFoc ? P.emerald : P.text), 'center');
   if (interactive) {
-    addHit(canvas, { x: 64, y: 179, w: 118, h: 19 }, () => {
+    addHit(canvas, { x: 63, y: 176, w: 124, h: 24 }, () => {
       const cur = EQ_FILTER_TYPES.indexOf(b.type);
       b.type = EQ_FILTER_TYPES[(cur + 1) % EQ_FILTER_TYPES.length];
       state.eqInBandBox = true; state.eqSubFocus = 0; state.eqEditTarget = 'none'; syncUI();
@@ -839,8 +884,8 @@ function drawEqualizer(ctx, canvas, interactive) {
   pill(ctx, 254, 181, 24, 16, '−', P.track, P.text, P.border);
   pill(ctx, 282, 181, 24, 16, '+', P.track, P.text, P.border);
   if (interactive) {
-    addHit(canvas, { x: 252, y: 179, w: 28, h: 20 }, () => { adjustActiveEqParam(-1, false); });
-    addHit(canvas, { x: 281, y: 179, w: 28, h: 20 }, () => { adjustActiveEqParam(1, false); });
+    addHit(canvas, { x: 246, y: 176, w: 34, h: 24 }, () => { adjustActiveEqParam(-1, false); });
+    addHit(canvas, { x: 280, y: 176, w: 34, h: 24 }, () => { adjustActiveEqParam(1, false); });
   }
 
   const gainUsed = (b.type === 'Peak' || b.type === 'Low Shelf' || b.type === 'High Shelf');
@@ -861,7 +906,7 @@ function drawEqualizer(ctx, canvas, interactive) {
     txt(ctx, c.l, px + 6, 209, '7px ui-monospace, monospace', lc, 'left');
     txt(ctx, c.v, px + 87, 220, 'bold 9.5px ui-monospace, monospace', vc, 'right');
     if (interactive) {
-      addHit(canvas, { x: px, y: 201, w: 93, h: 27 }, () => {
+      addHit(canvas, { x: px - 2, y: 201, w: 97, h: 35 }, () => {
         state.eqActiveParam = idx; state.eqInBandBox = true; state.eqSubFocus = 1 + idx; state.eqEditTarget = c.target; syncUI();
       });
     }
@@ -881,7 +926,7 @@ function drawSpectrum(ctx, canvas, interactive) {
     const brd = (sel && foc) ? '#fff' : ((sel || foc) ? P.emerald : P.border);
     fillRR(ctx, sx, 42, 57, 22, 4, bg, brd, (foc && !sel) ? 1.8 : 1);
     txt(ctx, s, sx + 28.5, 53.5, 'bold 9.5px ui-monospace, monospace', fg, 'center');
-    if (interactive) addHit(canvas, { x: sx, y: 41, w: 58, h: 24 }, () => { state.fftSource = i; state.focusIdx = i + 1; syncUI(); });
+    if (interactive) addHit(canvas, { x: sx - 2, y: 41, w: 61, h: 28 }, () => { state.fftSource = i; state.focusIdx = i + 1; syncUI(); });
   });
 
   fillRR(ctx, 8, 70, 304, 164, 6, P.card, P.border);
@@ -953,41 +998,74 @@ function drawSystem(ctx, canvas, interactive) {
   drawSubHeader(ctx, canvas, 'System / Status', state.focusIdx === 0);
 
   const c0 = histCpu0[HIST_LEN - 1], c1 = histCpu1[HIST_LEN - 1], sr = histSram[HIST_LEN - 1], ps = histPsram[HIST_LEN - 1];
-  fillRR(ctx, 8, 42, 149, 104, 6, P.card, P.border);
-  txt(ctx, `CPU0:${Math.round(c0)}%`, 14, 51, 'bold 7.5px ui-monospace, monospace', P.cyan, 'left');
-  txt(ctx, `CPU1:${Math.round(c1)}%`, 151, 51, 'bold 7.5px ui-monospace, monospace', P.emerald, 'right');
-  drawSparkline(ctx, 14, 59, 137, 81, [
+  fillRR(ctx, 8, 42, 149, 72, 6, P.card, P.border);
+  txt(ctx, `CPU0:${Math.round(c0)}%`, 14, 50, 'bold 7.5px ui-monospace, monospace', P.cyan, 'left');
+  txt(ctx, `CPU1:${Math.round(c1)}%`, 151, 50, 'bold 7.5px ui-monospace, monospace', P.emerald, 'right');
+  drawSparkline(ctx, 14, 57, 137, 52, [
     { data: histCpu1, color: P.emerald, fill: P.emeraldDim },
     { data: histCpu0, color: P.cyan,    fill: null },
   ]);
 
   // Shared INT SRAM + EXT PSRAM graph
-  fillRR(ctx, 163, 42, 149, 104, 6, P.card, P.border);
-  txt(ctx, `INT SRAM:${Math.round(sr)}%`, 167, 51, 'bold 6.5px ui-monospace, monospace', P.amber, 'left');
-  txt(ctx, `EXT PSRAM:${Math.round(ps)}%`, 308, 51, 'bold 6.5px ui-monospace, monospace', P.cyan, 'right');
-  drawSparkline(ctx, 169, 59, 137, 81, [
+  fillRR(ctx, 163, 42, 149, 72, 6, P.card, P.border);
+  txt(ctx, `INT SRAM:${Math.round(sr)}%`, 167, 50, 'bold 6.5px ui-monospace, monospace', P.amber, 'left');
+  txt(ctx, `EXT PSRAM:${Math.round(ps)}%`, 308, 50, 'bold 6.5px ui-monospace, monospace', P.cyan, 'right');
+  drawSparkline(ctx, 169, 57, 137, 52, [
     { data: histSram,  color: P.amber, fill: P.amberDim },
     { data: histPsram, color: P.cyan,  fill: null },
   ]);
 
-  // LCD Backlight Card (emerald outline when focused; solid emerald fill when selected/editing)
-  const blFoc = state.focusIdx === 1;
-  const blBg  = state.editingBacklight ? P.emerald : P.card;
-  const blFg  = state.editingBacklight ? P.darkText : (blFoc ? P.emerald : P.text);
-  fillRR(ctx, 8, 152, 304, 38, 6, blBg, state.editingBacklight ? null : (blFoc ? P.emerald : P.border), blFoc ? 1.8 : 1);
-  txt(ctx, state.editingBacklight ? 'LCD BACKLIGHT (TURN TO ADJUST)' : 'LCD BACKLIGHT (32 kHz PWM)', 16, 162, 'bold 7.5px ui-monospace, monospace', blFg, 'left');
-  txt(ctx, `${state.backlight}%`, 304, 162, 'bold 9px ui-monospace, monospace', state.editingBacklight ? P.darkText : P.emerald, 'right');
-  drawHSlider(ctx, 16, 174, 288, 9, state.backlight / 100, state.editingBacklight ? P.text : P.emerald, blFoc, state.editingBacklight);
+  // LCD Backlight Card (y=118..152)
+  const blFoc  = state.focusIdx === 1;
+  const blEdit = state.sysEditTarget === 'bl';
+  const blBg   = blEdit ? P.emerald : P.card;
+  const blFg   = blEdit ? P.darkText : (blFoc ? P.emerald : P.text);
+  fillRR(ctx, 8, 118, 304, 34, 6, blBg, blEdit ? null : (blFoc ? P.emerald : P.border), blFoc ? 1.8 : 1);
+  txt(ctx, blEdit ? 'LCD BACKLIGHT (TURN TO ADJUST)' : 'LCD BACKLIGHT (32 kHz PWM)', 16, 127, 'bold 7.5px ui-monospace, monospace', blFg, 'left');
+  txt(ctx, `${state.backlight}%`, 304, 127, 'bold 9px ui-monospace, monospace', blEdit ? P.darkText : P.emerald, 'right');
+  drawHSlider(ctx, 16, 137, 288, 9, state.backlight / 100, blEdit ? P.text : P.emerald, blFoc, blEdit);
   if (interactive) {
     const blDrag = (lx) => {
       state.backlight = Math.round(Math.max(0.05, Math.min(1, (lx - 16) / 288)) * 100);
-      state.focusIdx = 1; state.editingBacklight = false; syncUI();
+      state.focusIdx = 1; state.sysEditTarget = 'none'; syncUI();
     };
-    addHit(canvas, { x: 12, y: 166, w: 296, h: 22 }, blDrag, blDrag);
+    addHit(canvas, { x: 8, y: 118, w: 304, h: 36 }, blDrag, blDrag);
   }
 
-  // AMP RESET button (emerald outline when focused; bright green flash briefly on press!)
-  const rstFoc   = state.focusIdx === 2;
+  // Configurable Audio-Detect Amp Timers Row (y=156..192)
+  const drawTimerCard = (x, y, w, h, label, valStr, focused, editing, onStep, onToggleEdit) => {
+    const bg     = editing ? P.emerald : P.card;
+    const lblCol = editing ? P.darkText : (focused ? P.emerald : P.muted);
+    const valCol = editing ? P.darkText : P.text;
+    const btnBg  = editing ? P.bg : P.track;
+    const btnBrd = editing ? P.bg : P.border;
+    fillRR(ctx, x, y, w, h, 6, bg, editing ? null : (focused ? P.emerald : P.border), focused ? 1.8 : 1);
+    txt(ctx, label, x + 6, y + 8, 'bold 7px ui-monospace, monospace', lblCol, 'left');
+    pill(ctx, x + 6, y + 15, 26, 16, '−', btnBg, P.text, btnBrd, 'bold 10px ui-monospace, monospace');
+    pill(ctx, x + w - 32, y + 15, 26, 16, '+', btnBg, P.text, btnBrd, 'bold 10px ui-monospace, monospace');
+    txt(ctx, valStr, x + w / 2, y + 23.5, 'bold 10px ui-monospace, monospace', valCol, 'center');
+    if (interactive) {
+      addHit(canvas, { x, y, w, h }, onToggleEdit);
+      addHit(canvas, { x, y: y + 8, w: 42, h: 28 }, () => onStep(-1));
+      addHit(canvas, { x: x + w - 42, y: y + 8, w: 42, h: 28 }, () => onStep(1));
+    }
+  };
+
+  drawTimerCard(
+    8, 156, 149, 36, 'AMP ON DELAY', fmtAmpOnDelay(state.ampOnDelayMs),
+    state.focusIdx === 2, state.sysEditTarget === 'ampOn',
+    (d) => { state.focusIdx = 2; state.sysEditTarget = 'none'; stepAmpOnDelay(d); },
+    () => { state.focusIdx = 2; state.sysEditTarget = (state.sysEditTarget === 'ampOn') ? 'none' : 'ampOn'; syncUI(); }
+  );
+  drawTimerCard(
+    163, 156, 149, 36, 'AMP OFF DELAY', fmtAmpOffDelay(state.ampOffDelaySec),
+    state.focusIdx === 3, state.sysEditTarget === 'ampOff',
+    (d) => { state.focusIdx = 3; state.sysEditTarget = 'none'; stepAmpOffDelay(d); },
+    () => { state.focusIdx = 3; state.sysEditTarget = (state.sysEditTarget === 'ampOff') ? 'none' : 'ampOff'; syncUI(); }
+  );
+
+  // AMP RESET button (y=196..234)
+  const rstFoc   = state.focusIdx === 4;
   const rstFlash = performance.now() < state.ampResetFlashUntil;
   const rstBg    = rstFlash ? P.greenFlash : P.card;
   const rstFg    = rstFlash ? P.darkText : (rstFoc ? P.emerald : P.text);
@@ -996,21 +1074,21 @@ function drawSystem(ctx, canvas, interactive) {
   txt(ctx, rstFlash ? 'RESET SENT' : 'AMP RESET', 82, 210, 'bold 9.5px ui-monospace, monospace', rstFg, 'center');
   txt(ctx, rstFlash ? 'Amp reset triggered' : 'Pulse RESETn 250ms', 82, 224, '7px ui-monospace, monospace', rstSub, 'center');
   if (interactive) {
-    addHit(canvas, { x: 8, y: 196, w: 149, h: 38 }, () => { triggerAmpReset(); });
+    addHit(canvas, { x: 8, y: 196, w: 149, h: 42 }, () => { triggerAmpReset(); });
   }
 
-  // Wi-Fi IP Address & Uptime box (moved from header; PSRAM now shared with SRAM graph)
+  // Wi-Fi IP Address & Uptime box
   fillRR(ctx, 163, 196, 149, 38, 6, P.card, P.border);
   txt(ctx, state.wifiConnected ? 'IP: 192.168.1.42' : 'WiFi: Disconnected',
       237, 210, 'bold 8px ui-monospace, monospace', state.wifiConnected ? P.cyan : P.muted, 'center');
-  txt(ctx, state.wifiConnected ? 'Up 04:12 • WiFi Connected' : 'Up 04:12 • Offline',
-      237, 224, '7px ui-monospace, monospace', P.muted, 'center');
+  txt(ctx, state.audioSim ? 'Up 04:12 • Audio ON' : 'Up 04:12 • No Audio',
+      237, 224, '7px ui-monospace, monospace', state.audioSim ? P.emerald : P.muted, 'center');
 }
 
 function triggerAmpReset() {
   state.ampResetFlashUntil = performance.now() + 900;
-  state.ampFault = false; state.ampClip = false;
-  state.focusIdx = 2; state.editingBacklight = false;
+  state.ampFault = false; state.ampClip = false; state.ampInReset = false;
+  state.focusIdx = 4; state.sysEditTarget = 'none';
   syncUI();
 }
 
@@ -1021,7 +1099,7 @@ function goTo(id) {
   state.homeVolSelected = false;
   state.inputBoxActive = -1; state.inputSubFocus = 0; state.inputEditTarget = 'none';
   state.eqInBandBox = false; state.eqSubFocus = 0; state.eqEditTarget = 'none';
-  state.editingBacklight = false;
+  state.sysEditTarget = 'none';
   syncUI();
 }
 
@@ -1073,7 +1151,7 @@ function focusCount(s) {
   if (s === 'inputs') return 5;
   if (s === 'eq') return 13;
   if (s === 'spectrum') return 6;
-  if (s === 'system') return 3;
+  if (s === 'system') return 5;
   return 1;
 }
 
@@ -1081,9 +1159,16 @@ function onEncoderTurn(delta) {
   state.knobAngle += delta * 22;
   document.getElementById('knobIndicator').style.transform = `rotate(${state.knobAngle}deg)`;
 
-  if (state.screen === 'system' && state.editingBacklight) {
-    state.backlight = Math.max(5, Math.min(100, state.backlight + delta * 5));
-    syncUI(); return;
+  if (state.screen === 'system' && state.sysEditTarget !== 'none') {
+    if (state.sysEditTarget === 'bl') {
+      state.backlight = Math.max(5, Math.min(100, state.backlight + delta * 5));
+      syncUI();
+    } else if (state.sysEditTarget === 'ampOn') {
+      stepAmpOnDelay(delta);
+    } else if (state.sysEditTarget === 'ampOff') {
+      stepAmpOffDelay(delta);
+    }
+    return;
   }
   if (state.screen === 'inputs' && state.inputBoxActive >= 0 && state.inputEditTarget !== 'none') {
     const inp = state.inputs[state.inputBoxActive];
@@ -1133,7 +1218,7 @@ function onEncoderTurn(delta) {
 
 function onEncoderPress() {
   if (state.screen === 'home' && state.homeVolSelected) { state.homeVolSelected = false; state.focusIdx = 7; syncUI(); return; }
-  if (state.screen === 'system' && state.editingBacklight) { state.editingBacklight = false; syncUI(); return; }
+  if (state.screen === 'system' && state.sysEditTarget !== 'none') { state.sysEditTarget = 'none'; syncUI(); return; }
   if (state.screen === 'inputs' && state.inputBoxActive >= 0 && state.inputEditTarget !== 'none') {
     state.inputEditTarget = 'none'; syncUI(); return;
   }
@@ -1177,8 +1262,10 @@ function onEncoderPress() {
     if (state.focusIdx === 0) goHome(); else state.fftSource = state.focusIdx - 1;
   } else if (state.screen === 'system') {
     if (state.focusIdx === 0) goHome();
-    else if (state.focusIdx === 1) state.editingBacklight = true;
-    else if (state.focusIdx === 2) triggerAmpReset();
+    else if (state.focusIdx === 1) state.sysEditTarget = 'bl';
+    else if (state.focusIdx === 2) state.sysEditTarget = 'ampOn';
+    else if (state.focusIdx === 3) state.sysEditTarget = 'ampOff';
+    else if (state.focusIdx === 4) triggerAmpReset();
   } else {
     goHome();
   }
@@ -1228,6 +1315,10 @@ function syncUI() {
   mBtn.textContent = state.muted ? 'Muted: ON' : 'Mute';
   mBtn.className = 'px-2.5 py-1 rounded-md border font-medium ' + (state.muted ? 'border-[var(--error)] bg-[var(--error)] text-white' : idleCls);
 
+  const aBtn = document.getElementById('btnAmpOff');
+  aBtn.textContent = state.ampInReset ? 'Amp: OFF (Reset)' : 'Amp: ON';
+  aBtn.className = 'px-2.5 py-1 rounded-md border font-medium ' + (!state.ampInReset ? 'border-emerald-500 bg-emerald-500 text-black' : idleCls);
+
   const fBtn = document.getElementById('btnFault');
   fBtn.textContent = state.ampFault ? 'FAULT Active' : 'Amp Fault';
   fBtn.className = 'px-2.5 py-1 rounded-md border font-medium ' + (state.ampFault ? 'border-[var(--error)] bg-[var(--error)] text-white' : idleCls);
@@ -1274,8 +1365,19 @@ function syncUI() {
     modeLabel = 'FFT: TAP SELECT';
     hintHtml  = 'Turn: Focus Tap<br/>Press: Select / Back';
   } else if (state.screen === 'system') {
-    modeLabel = state.editingBacklight ? 'SYS EDIT: BACKLIGHT' : 'SYS: FOCUS';
-    hintHtml  = state.editingBacklight ? 'Turn: Brightness<br/>Press: Done' : 'Turn: Back / BL / Reset<br/>Press: Edit / Trigger';
+    if (state.sysEditTarget === 'bl') {
+      modeLabel = 'SYS EDIT: BACKLIGHT';
+      hintHtml  = 'Turn: Brightness<br/>Press: Done';
+    } else if (state.sysEditTarget === 'ampOn') {
+      modeLabel = 'SYS EDIT: AMP ON DELAY';
+      hintHtml  = 'Turn: 0.0–10.0 s<br/>Press: Done';
+    } else if (state.sysEditTarget === 'ampOff') {
+      modeLabel = 'SYS EDIT: AMP OFF DELAY';
+      hintHtml  = 'Turn: 10 s–60 min / Never<br/>Press: Done';
+    } else {
+      modeLabel = 'SYS: FOCUS';
+      hintHtml  = 'Turn: Back / BL / On / Off / Rst<br/>Press: Edit / Trigger';
+    }
   } else {
     modeLabel = 'METERS';
     hintHtml  = 'Press: Back Home';
@@ -1286,6 +1388,7 @@ function syncUI() {
 
 buildChrome();
 document.getElementById('btnMute').addEventListener('click', () => { state.muted = !state.muted; syncUI(); });
+document.getElementById('btnAmpOff').addEventListener('click', () => { state.ampInReset = !state.ampInReset; syncUI(); });
 document.getElementById('btnFault').addEventListener('click', () => { state.ampFault = !state.ampFault; syncUI(); });
 document.getElementById('btnClip').addEventListener('click', () => { state.ampClip = !state.ampClip; syncUI(); });
 document.getElementById('btnCodecErr').addEventListener('click', () => { state.codecErr = !state.codecErr; syncUI(); });

@@ -4,15 +4,17 @@
 #include "audio/audio_engine.h"
 #include "config.h"
 #include "hw/board_hw.h"
+#include "hw/settings_store.h"
 #include "pins_host.h"
 #include "telemetry.h"
 #include "ui/ui_manager.h"
 
 namespace {
 
-BoardHw     g_hw;
-AudioEngine g_audio;
-UiManager   g_ui;
+SettingsStore g_settings;
+BoardHw       g_hw;
+AudioEngine   g_audio;
+UiManager     g_ui;
 
 }  // namespace
 
@@ -32,20 +34,28 @@ void setup() {
                   static_cast<unsigned long>(ESP.getPsramSize()),
                   heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
 
-    // 1. Initialize Codec (I2S_NUM_0) and Bluetooth (I2S_NUM_1) leaders and prime DAC silence
+    // 1. Load persisted user settings (backlight, amp on/off delays, master volume) on Core 0
+    g_settings.begin();
+    const UserSettings& cfg = g_settings.get();
+    g_hw.setAmpOnDelayMs(cfg.ampOnDelayMs);
+    g_hw.setAmpOffDelaySec(cfg.ampOffDelaySec);
+    g_audio.setMasterVolume(cfg.masterVolDb, cfg.masterMuted);
+
+    // 2. Initialize Codec (I2S_NUM_0) and Bluetooth (I2S_NUM_1) leaders and prime DAC silence
     if (g_audio.begin()) {
-        // 2. Start Core 1 real-time BT -> Codec passthrough before releasing amp
+        // 3. Start Core 1 real-time audio passthrough & per-source detection task
         g_audio.startTask();
 
-        // 3. Amplifier power-up sequence: wait for codec/rail settling, then release RESETn
-        g_hw.releaseAmplifierAfterStartup();
+        // 4. Amplifier startup sequence: settle codec/rails, then hold AMP OFF (standby)
+        //    until audio is detected (or release ON immediately if ampOffDelaySec == 0).
+        g_hw.completeStartupSequence();
     } else {
         Serial.println("[AUDIO] Init failed; keeping amplifier in reset!");
     }
 
-    // 4. Initialize Core 0 user inputs (rotary encoder + switch) and LCD/Touch UI
+    // 5. Initialize Core 0 user inputs (rotary encoder + switch) and LCD/Touch UI
     g_hw.beginEncoder();
-    if (g_ui.begin(g_hw, g_audio)) {
+    if (g_ui.begin(g_hw, g_audio, g_settings)) {
         g_ui.startTask();
     }
 }
@@ -58,8 +68,11 @@ void loop() {
         const uint32_t blocks = g_audio.blocksTransferred();
         if (blocks > 50) {
             reportedStreaming = true;
-            Serial.printf("[AUDIO] Passthrough active (%lu blocks, Free SRAM=%zu B, Free PSRAM=%lu B)\n",
+            const BoardStatus st = g_hw.status();
+            Serial.printf("[AUDIO] Pipeline active (%lu blocks, amp=%s, srcMask=0x%02X, Free SRAM=%zu B, Free PSRAM=%lu B)\n",
                           static_cast<unsigned long>(blocks),
+                          st.ampFault ? "FAULT" : (st.ampInReset ? "OFF" : "ON"),
+                          static_cast<unsigned>(st.audioSourceMask),
                           heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
                           static_cast<unsigned long>(ESP.getFreePsram()));
         }

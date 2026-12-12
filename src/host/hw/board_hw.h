@@ -2,13 +2,19 @@
 
 #include <stdint.h>
 
+#include "config.h"
+
 struct BoardStatus {
-    bool ampFault;          // FAULTn asserted (LOW)
-    bool ampClipOtw;        // CLIP/OTWn asserted (LOW)
-    bool codecError;        // Codec error latch asserted (HIGH)
-    bool analogJack;        // Analog jack inserted (HIGH)
-    bool ampResetActive;    // RESETn currently held LOW for reset pulse
-    bool ampResetCooldown;  // 60 s fault lockout active
+    bool    ampFault;          // FAULTn asserted (LOW) while amplifier is active
+    bool    ampClipOtw;        // CLIP/OTWn asserted (LOW)
+    bool    codecError;        // Codec error latch asserted (HIGH)
+    bool    analogJack;        // Analog jack inserted (HIGH)
+    bool    ampInReset;        // PIN_AMP_RESET_N currently held LOW (boot, standby OFF, or reset pulse)
+    bool    ampStandby;        // Amplifier intentionally held in standby reset (awaiting audio)
+    bool    ampResetActive;    // RESETn currently held LOW for a 250 ms fault/manual reset pulse
+    bool    ampResetCooldown;  // 60 s fault lockout active
+    bool    audioDetected;     // True when any unmuted/active source currently has audio detected
+    uint8_t audioSourceMask;   // Bitmask (AUDIO_SRC_*_BIT) of sources currently detecting audio
 };
 
 class BoardHw {
@@ -19,13 +25,23 @@ public:
     // Initializes rotary encoder (PCNT full-quad, no internal pull-ups) and Bounce2 switch.
     bool beginEncoder();
 
-    // Waits AMP_STARTUP_SETTLE_MS and releases PIN_AMP_RESET_N HIGH.
-    void releaseAmplifierAfterStartup();
+    // Waits AMP_STARTUP_SETTLE_MS after I2S clocks start, then enters StandbyReset (AMP OFF)
+    // unless ampOffDelaySec == 0 ("Never"), in which case it releases RESETn HIGH (AMP ON).
+    void completeStartupSequence();
 
-    // Immediately initiates a 250 ms RESETn LOW pulse and clears auto-reset lockout.
+    // Immediately initiates a 250 ms RESETn LOW pulse, clears fault lockout, and brings amp ON.
     void triggerManualAmpReset();
 
-    // Polls encoder, button, hardware status pins, and non-blocking amp fault auto-reset FSM.
+    // Updates audio-detection input from Core 0 (debounced per-source mask).
+    void setAudioDetected(bool detected, uint8_t sourceMask);
+
+    // Configurable audio-detect -> amp ON delay (0..10000 ms) and no-audio -> amp OFF delay (0=Never, 10..3600 s).
+    void     setAmpOnDelayMs(uint16_t ms);
+    void     setAmpOffDelaySec(uint16_t sec);
+    uint16_t ampOnDelayMs() const { return ampOnDelayMs_; }
+    uint16_t ampOffDelaySec() const { return ampOffDelaySec_; }
+
+    // Polls encoder, button, hardware status pins, and non-blocking amp standby/fault FSM.
     // Call regularly from Core 0.
     void update();
 
@@ -40,6 +56,7 @@ public:
 private:
     enum class AmpState : uint8_t {
         InBootReset,
+        StandbyReset,
         Normal,
         ResetPulseLow,
         RetryWait,
@@ -47,6 +64,8 @@ private:
     };
 
     void beginAmpResetPulse(uint32_t nowMs);
+    void enterStandbyReset(uint32_t nowMs, const char* reason);
+    void releaseAmpToNormal(uint32_t nowMs, const char* reason);
     void pollStatusPins();
     void updateAmpFsm(uint32_t nowMs);
 
@@ -56,6 +75,17 @@ private:
     uint32_t    lastFaultClearedMs_   = 0;
     bool        hadPriorFault_        = false;
     uint8_t     retryCount_           = 0;
+
+    // Audio-driven amp wake/standby configuration & timers
+    uint16_t    ampOnDelayMs_         = AMP_ON_DELAY_DEFAULT_MS;
+    uint16_t    ampOffDelaySec_       = AMP_OFF_DELAY_DEFAULT_SEC;
+    bool        audioDetected_        = false;
+    uint8_t     audioSourceMask_      = 0;
+    bool        audioOnTimerActive_   = false;
+    uint32_t    audioDetectedSinceMs_ = 0;
+    uint32_t    lastAudioDetectedMs_  = 0;
+
+    // Encoder state
     int64_t     lastDetentCount_      = 0;
     int32_t     pendingDelta_         = 0;
     bool        pendingButtonPress_   = false;

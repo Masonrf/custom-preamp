@@ -1,0 +1,44 @@
+#pragma once
+
+#include <stdint.h>
+
+#include "config.h"
+
+struct UserSettings {
+    uint8_t  backlightPct   = LCD_BL_DEFAULT_PCT;
+    uint16_t ampOnDelayMs   = AMP_ON_DELAY_DEFAULT_MS;
+    uint16_t ampOffDelaySec = AMP_OFF_DELAY_DEFAULT_SEC;
+    float    masterVolDb    = -20.0f;
+    bool     masterMuted    = false;
+};
+
+// Core 0 NVS settings store (Preferences) with write debouncing to limit flash wear.
+class SettingsStore {
+public:
+    bool begin();
+
+    const UserSettings& get() const { return current_; }
+
+    // Clamps and stages updated settings; commits to NVS after NVS_SAVE_DEBOUNCE_MS.
+    void setBacklightPct(uint8_t pct);
+    void setAmpOnDelayMs(uint16_t ms);
+    void setAmpOffDelaySec(uint16_t sec);
+    void setMasterVolume(float db, bool muted);
+
+    // Call regularly from Core 0 to flush debounced writes to NVS.
+    void update(uint32_t nowMs);
+
+    static uint8_t  clampBacklightPct(uint8_t pct);
+    static uint16_t clampAmpOnDelayMs(uint16_t ms);
+    static uint16_t clampAmpOffDelaySec(uint16_t sec);
+    static float    clampVolumeDb(float db);
+
+private:
+    void markDirty();
+
+    UserSettings current_{};
+    UserSettings saved_{};
+    bool         ready_         = false;
+    bool         dirty_         = false;
+    uint32_t     lastChangeMs_  = 0;
+};

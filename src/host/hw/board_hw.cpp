@@ -6,11 +6,17 @@
 
 #include "config.h"
 #include "pins_host.h"
+#include "settings_store.h"
 
 namespace {
 
 ESP32Encoder g_encoder;
 Bounce       g_encButton;
+
+inline uint32_t elapsedSince(uint32_t nowMs, uint32_t sinceMs) {
+    const int32_t diff = static_cast<int32_t>(nowMs - sinceMs);
+    return (diff > 0) ? static_cast<uint32_t>(diff) : 0u;
+}
 
 }  // namespace
 
@@ -18,7 +24,9 @@ void BoardHw::initSafeBootGpios() {
     // Hold amplifier safely in reset until codec I2S clocks are running
     pinMode(PIN_AMP_RESET_N, OUTPUT);
     digitalWrite(PIN_AMP_RESET_N, LOW);
-    ampState_ = AmpState::InBootReset;
+    ampState_           = AmpState::InBootReset;
+    status_.ampInReset  = true;
+    status_.ampStandby  = false;
 
     // Keep unused BT I2S DOUT driven LOW (wired to ESP32-BT GPIO 14 with pull-down)
     pinMode(PIN_BT_I2S_DOUT, OUTPUT);
@@ -59,43 +67,126 @@ bool BoardHw::beginEncoder() {
     return true;
 }
 
-void BoardHw::releaseAmplifierAfterStartup() {
+void BoardHw::completeStartupSequence() {
     delay(AMP_STARTUP_SETTLE_MS);
-    digitalWrite(PIN_AMP_RESET_N, HIGH);
-    ampState_            = AmpState::Normal;
-    ampStateTimestampMs_ = millis();
-    delay(10);
+    const uint32_t nowMs = millis();
 
-    pollStatusPins();
-    status_.ampResetActive   = false;
-    status_.ampResetCooldown = false;
+    if (ampOffDelaySec_ == 0u) {
+        // Standby disabled ("Never"): release amplifier ON immediately after startup settle
+        releaseAmpToNormal(nowMs, "startup (standby=Never)");
+        delay(10);
+        pollStatusPins();
+        Serial.printf("[AMP] Startup settle complete (%lu ms); AMP ON (FAULT=%d, CLIP_OTW=%d, CODEC_ERR=%d, JACK=%d)\n",
+                      static_cast<unsigned long>(AMP_STARTUP_SETTLE_MS),
+                      status_.ampFault ? 1 : 0,
+                      status_.ampClipOtw ? 1 : 0,
+                      status_.codecError ? 1 : 0,
+                      status_.analogJack ? 1 : 0);
+    } else {
+        // Default: keep amplifier safely in reset (AMP OFF) until audio is detected
+        digitalWrite(PIN_AMP_RESET_N, LOW);
+        ampState_                = AmpState::StandbyReset;
+        ampStateTimestampMs_     = nowMs;
+        audioOnTimerActive_      = false;
+        status_.ampInReset       = true;
+        status_.ampStandby       = true;
+        status_.ampResetActive   = false;
+        status_.ampResetCooldown = false;
 
-    Serial.printf("[AMP] Released RESETn after %lu ms settle (FAULT=%d, CLIP_OTW=%d, CODEC_ERR=%d, JACK=%d)\n",
-                  static_cast<unsigned long>(AMP_STARTUP_SETTLE_MS),
-                  status_.ampFault ? 1 : 0,
-                  status_.ampClipOtw ? 1 : 0,
-                  status_.codecError ? 1 : 0,
-                  status_.analogJack ? 1 : 0);
+        const bool rawFault = (digitalRead(PIN_AMP_FAULT_N) == LOW);
+        pollStatusPins();
+
+        Serial.printf("[AMP] Startup settle complete (%lu ms); holding RESETn LOW -> AMP OFF "
+                      "(onDelay=%u ms, offDelay=%u s, rawFAULT=%d, CLIP_OTW=%d, CODEC_ERR=%d, JACK=%d)\n",
+                      static_cast<unsigned long>(AMP_STARTUP_SETTLE_MS),
+                      static_cast<unsigned>(ampOnDelayMs_),
+                      static_cast<unsigned>(ampOffDelaySec_),
+                      rawFault ? 1 : 0,
+                      status_.ampClipOtw ? 1 : 0,
+                      status_.codecError ? 1 : 0,
+                      status_.analogJack ? 1 : 0);
+    }
 }
 
 void BoardHw::triggerManualAmpReset() {
+    if (ampState_ == AmpState::InBootReset) return;
     const uint32_t nowMs = millis();
     retryCount_          = 0;
     hadPriorFault_       = false;
-    Serial.println("[AMP] Manual RESETn pulse triggered (250 ms LOW)");
+    lastAudioDetectedMs_ = nowMs;
+    Serial.println("[AMP] Manual RESETn pulse triggered (250 ms LOW -> AMP ON)");
     beginAmpResetPulse(nowMs);
+}
+
+void BoardHw::setAudioDetected(bool detected, uint8_t sourceMask) {
+    audioDetected_          = detected;
+    audioSourceMask_        = sourceMask;
+    status_.audioDetected   = detected;
+    status_.audioSourceMask = sourceMask;
+}
+
+void BoardHw::setAmpOnDelayMs(uint16_t ms) {
+    ampOnDelayMs_ = SettingsStore::clampAmpOnDelayMs(ms);
+}
+
+void BoardHw::setAmpOffDelaySec(uint16_t sec) {
+    const uint16_t clamped = SettingsStore::clampAmpOffDelaySec(sec);
+    if (clamped == ampOffDelaySec_) return;
+    ampOffDelaySec_ = clamped;
+
+    const uint32_t nowMs = millis();
+    if (ampState_ == AmpState::StandbyReset && ampOffDelaySec_ == 0u) {
+        releaseAmpToNormal(nowMs, "standby disabled (Never)");
+    } else if (ampState_ == AmpState::Normal && ampOffDelaySec_ > 0u) {
+        // Restart silence countdown cleanly when user adjusts the timeout
+        lastAudioDetectedMs_ = nowMs;
+    }
 }
 
 void BoardHw::beginAmpResetPulse(uint32_t nowMs) {
     digitalWrite(PIN_AMP_RESET_N, LOW);
-    ampState_            = AmpState::ResetPulseLow;
-    ampStateTimestampMs_ = nowMs;
+    ampState_                = AmpState::ResetPulseLow;
+    ampStateTimestampMs_     = nowMs;
+    status_.ampInReset       = true;
+    status_.ampStandby       = false;
     status_.ampResetActive   = true;
     status_.ampResetCooldown = false;
 }
 
+void BoardHw::enterStandbyReset(uint32_t nowMs, const char* reason) {
+    digitalWrite(PIN_AMP_RESET_N, LOW);
+    ampState_                = AmpState::StandbyReset;
+    ampStateTimestampMs_     = nowMs;
+    audioOnTimerActive_      = false;
+    retryCount_              = 0;
+    hadPriorFault_           = false;
+    status_.ampInReset       = true;
+    status_.ampStandby       = true;
+    status_.ampResetActive   = false;
+    status_.ampResetCooldown = false;
+    status_.ampFault         = false;
+    Serial.printf("[AMP] Entering standby (%s) -> RESETn LOW (AMP OFF)\n", reason);
+}
+
+void BoardHw::releaseAmpToNormal(uint32_t nowMs, const char* reason) {
+    digitalWrite(PIN_AMP_RESET_N, HIGH);
+    ampState_                = AmpState::Normal;
+    ampStateTimestampMs_     = nowMs;
+    lastAudioDetectedMs_     = nowMs;
+    audioOnTimerActive_      = false;
+    status_.ampInReset       = false;
+    status_.ampStandby       = false;
+    status_.ampResetActive   = false;
+    status_.ampResetCooldown = false;
+    Serial.printf("[AMP] Releasing RESETn HIGH (%s) -> AMP ON\n", reason);
+}
+
 void BoardHw::pollStatusPins() {
-    status_.ampFault   = (digitalRead(PIN_AMP_FAULT_N) == LOW);
+    const bool rawFault = (digitalRead(PIN_AMP_FAULT_N) == LOW);
+    // Mask FAULTn while intentionally holding the amp in boot/standby reset
+    status_.ampFault   = (ampState_ == AmpState::InBootReset || ampState_ == AmpState::StandbyReset)
+                             ? false
+                             : rawFault;
     status_.ampClipOtw = (digitalRead(PIN_AMP_CLIP_OTW_N) == LOW);
     status_.codecError = (digitalRead(PIN_CODEC_ERR) == HIGH);
     status_.analogJack = (digitalRead(PIN_ANALOG_JACK_DET) == HIGH);
@@ -107,10 +198,36 @@ void BoardHw::updateAmpFsm(uint32_t nowMs) {
     }
 
     switch (ampState_) {
+        case AmpState::StandbyReset:
+            if (ampOffDelaySec_ == 0u) {
+                releaseAmpToNormal(nowMs, "standby=Never");
+                break;
+            }
+            if (audioDetected_) {
+                if (!audioOnTimerActive_) {
+                    audioOnTimerActive_   = true;
+                    audioDetectedSinceMs_ = nowMs;
+                }
+                if (elapsedSince(nowMs, audioDetectedSinceMs_) >= ampOnDelayMs_) {
+                    char reason[48];
+                    snprintf(reason, sizeof(reason), "audio src=0x%02X >= %u ms",
+                             static_cast<unsigned>(audioSourceMask_),
+                             static_cast<unsigned>(ampOnDelayMs_));
+                    releaseAmpToNormal(nowMs, reason);
+                }
+            } else {
+                audioOnTimerActive_ = false;
+            }
+            break;
+
         case AmpState::Normal:
+            if (audioDetected_) {
+                lastAudioDetectedMs_ = nowMs;
+            }
+
             if (status_.ampFault) {
                 if (hadPriorFault_ &&
-                    static_cast<uint32_t>(nowMs - lastFaultClearedMs_) < AMP_FAULT_WINDOW_MS) {
+                    elapsedSince(nowMs, lastFaultClearedMs_) < AMP_FAULT_WINDOW_MS) {
                     ampState_                = AmpState::Cooldown;
                     ampStateTimestampMs_     = nowMs;
                     retryCount_              = 0;
@@ -122,12 +239,24 @@ void BoardHw::updateAmpFsm(uint32_t nowMs) {
                                   retryCount_, AMP_RESET_MAX_RETRIES);
                     beginAmpResetPulse(nowMs);
                 }
+                break;
+            }
+
+            if (ampOffDelaySec_ > 0u && !audioDetected_) {
+                const uint32_t offDelayMs = static_cast<uint32_t>(ampOffDelaySec_) * 1000u;
+                if (elapsedSince(nowMs, lastAudioDetectedMs_) >= offDelayMs) {
+                    char reason[40];
+                    snprintf(reason, sizeof(reason), "no audio for %u s",
+                             static_cast<unsigned>(ampOffDelaySec_));
+                    enterStandbyReset(nowMs, reason);
+                }
             }
             break;
 
         case AmpState::ResetPulseLow:
-            if (static_cast<uint32_t>(nowMs - ampStateTimestampMs_) >= AMP_RESET_PULSE_MS) {
+            if (elapsedSince(nowMs, ampStateTimestampMs_) >= AMP_RESET_PULSE_MS) {
                 digitalWrite(PIN_AMP_RESET_N, HIGH);
+                status_.ampInReset     = false;
                 status_.ampResetActive = false;
                 ampState_              = AmpState::RetryWait;
                 ampStateTimestampMs_   = nowMs;
@@ -135,15 +264,19 @@ void BoardHw::updateAmpFsm(uint32_t nowMs) {
             break;
 
         case AmpState::RetryWait: {
+            if (audioDetected_) {
+                lastAudioDetectedMs_ = nowMs;
+            }
             // Wait remainder of the 1 s retry period after releasing RESETn HIGH
             const uint32_t waitMs = AMP_RESET_RETRY_PERIOD_MS - AMP_RESET_PULSE_MS;
-            if (static_cast<uint32_t>(nowMs - ampStateTimestampMs_) >= waitMs) {
+            if (elapsedSince(nowMs, ampStateTimestampMs_) >= waitMs) {
                 if (!status_.ampFault) {
                     ampState_            = AmpState::Normal;
                     lastFaultClearedMs_  = nowMs;
+                    lastAudioDetectedMs_ = nowMs;
                     hadPriorFault_       = (retryCount_ > 0);
                     retryCount_          = 0;
-                    Serial.println("[AMP] Amplifier reset complete (FAULT cleared)");
+                    Serial.println("[AMP] Amplifier reset complete (FAULT cleared -> AMP ON)");
                 } else if (retryCount_ > 0 && retryCount_ < AMP_RESET_MAX_RETRIES) {
                     retryCount_++;
                     Serial.printf("[AMP] FAULTn still asserted; auto-reset attempt %u/%u\n",
@@ -161,12 +294,16 @@ void BoardHw::updateAmpFsm(uint32_t nowMs) {
         }
 
         case AmpState::Cooldown:
+            if (audioDetected_) {
+                lastAudioDetectedMs_ = nowMs;
+            }
             if (!status_.ampFault) {
                 ampState_                = AmpState::Normal;
                 status_.ampResetCooldown = false;
                 lastFaultClearedMs_      = nowMs;
+                lastAudioDetectedMs_     = nowMs;
                 hadPriorFault_           = false;
-            } else if (static_cast<uint32_t>(nowMs - ampStateTimestampMs_) >= AMP_RESET_COOLDOWN_MS) {
+            } else if (elapsedSince(nowMs, ampStateTimestampMs_) >= AMP_RESET_COOLDOWN_MS) {
                 status_.ampResetCooldown = false;
                 retryCount_              = 1;
                 Serial.println("[AMP] Cooldown expired; retrying amplifier reset (1/3)");

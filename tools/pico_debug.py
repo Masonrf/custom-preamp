@@ -237,7 +237,9 @@ def cmd_flash(args: argparse.Namespace) -> int:
         cli.enter_bootloader(args.target)
 
     try:
-        upload_cmd = [pio, "run", "-e", env_name, "-t", "nobuild", "-t", "upload", "--upload-port", upload_port]
+        # Omit `-t nobuild` so PlatformIO always flashes bootloader, partitions,
+        # boot_app0, and firmware (required on blank/unprogrammed ESP32 modules).
+        upload_cmd = [pio, "run", "-e", env_name, "-t", "upload", "--upload-port", upload_port]
         upload_env = os.environ.copy()
         esptool_cfg = REPO_ROOT / "esptool.cfg"
         if esptool_cfg.is_file():

@@ -10,14 +10,27 @@ enum class FftSource : uint8_t {
     Output    = 4,
 };
 
+enum class AudioInputSource : uint8_t {
+    Bluetooth = 0,
+    Analog    = 1,
+    Usb       = 2,
+    Spdif     = 3,
+};
+
+constexpr uint8_t AUDIO_SRC_BT_BIT            = (1u << 0);
+constexpr uint8_t AUDIO_SRC_ANALOG_BIT        = (1u << 1);
+constexpr uint8_t AUDIO_SRC_USB_BIT           = (1u << 2);
+constexpr uint8_t AUDIO_SRC_SPDIF_BIT         = (1u << 3);
+
 // TelemetryPacket::status_flags bit assignments
-constexpr uint8_t STATUS_AMP_FAULT          = (1u << 0); // FAULTn asserted (LOW)
+constexpr uint8_t STATUS_AMP_FAULT          = (1u << 0); // FAULTn asserted (LOW) while amp active
 constexpr uint8_t STATUS_AMP_CLIP_OTW       = (1u << 1); // CLIP/OTWn asserted (LOW)
 constexpr uint8_t STATUS_ANALOG_JACK        = (1u << 2); // Analog jack inserted (HIGH)
 constexpr uint8_t STATUS_CODEC_ERROR        = (1u << 3); // Codec error latch asserted (HIGH)
 constexpr uint8_t STATUS_EQ_BYPASS          = (1u << 4); // Global EQ bypass enabled
 constexpr uint8_t STATUS_MASTER_MUTE        = (1u << 5); // Master output muted
 constexpr uint8_t STATUS_AMP_RESET_COOLDOWN = (1u << 6); // 60 s auto-reset lockout active
+constexpr uint8_t STATUS_AMP_IN_RESET       = (1u << 7); // RESETn held LOW (boot, standby OFF, or reset pulse)
 
 // Meter channel order for meter_rms[10] and meter_peak[10]:
 // 0: BT L, 1: BT R, 2: Analog L, 3: Analog R, 4: USB L, 5: USB R,

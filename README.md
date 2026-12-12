@@ -193,14 +193,22 @@ This is the main ESP32 responsible for the system.
         * Both the LCD and webserver must read directly from this precomputed 64-bin snapshot
         * Neither the webserver nor the LCD should independently compute dB magnitudes or logarithmic bin averaging
 * Control/Status
+  * Audio Input Detection & Auto-Standby
+    * Monitors all 4 input sources in real time on Core 1 with a `250 ms` per-source debounce hold (respecting per-input mute states):
+      * Digital sources (`Bluetooth`, `USB`, `SPDIF`): any non-zero sample triggers detection
+      * `Analog` (gated by hardware jack detect): `-80 dBFS` signal threshold
+    * Controls the amplifier `RESETn` standby state (independent of display backlight dimming)
+    * Configurable timers persisted in NVS and exposed on the LCD System/Status page and the webserver:
+      * **Audio detected → Amp ON delay (`amp_on_delay_ms`):** default `0.5 s`, range `0.0 s – 10.0 s`
+      * **No audio → Amp OFF delay (`amp_off_delay_sec`):** default `5 min` (`300 s`), range `10 s – 60 min` or `Never` (`0`, always on)
   * Amplifier
-    * `RESETn` - holding LOW resets the amplifier IC
-    * `FAULTn` - active LOW; indicates the amplifier is in its fault state and cleared only on amplifier reset
+    * `RESETn` - holding LOW resets the amplifier IC (held LOW at boot after codec settling until audio is detected for `amp_on_delay_ms`, unless `amp_off_delay_sec` is set to `Never`; returns LOW after `amp_off_delay_sec` of no audio)
+    * `FAULTn` - active LOW; indicates the amplifier is in its fault state and cleared only on amplifier reset (masked while intentionally held in standby/boot reset)
       * Does not need to mute audio output since the amplifier enters hardware shutdown on its own
       * Auto-reset policy
         * Attempt automatic reset by pulsing `RESETn` LOW for `250 ms` then HIGH once per second for up to 3 retries
         * If the amplifier faults again within a 30 second window, wait 60 seconds before retrying
-        * Manual reset from the LCD or webserver can be triggered immediately
+        * Manual reset from the LCD or webserver can be triggered immediately (pulses `RESETn` LOW for 250 ms and brings the amplifier ON)
     * `CLIP/OTWn` - active LOW; indicates the signal is clipping or the amplifier is over temperature
   * Analog jack detect
     * Active HIGH; indicates an input is connected to the analog input jack
@@ -226,6 +234,7 @@ This is the main ESP32 responsible for the system.
       * Active HIGH polarity
       * LEDC PWM frequency `> 25 kHz` via `ledcAttach()` to stay above the audible audio band; target `32 kHz` at 10-bit resolution
       * Default brightness: `50%`
+      * UI-inactivity auto-dim: uses a dedicated timer (`60 s`, separate from `AMP OFF DELAY`) to smoothly fade the backlight to `0%` after the last encoder or touch interaction when no audio is present; never dims while audio is detected and wakes smoothly on audio detection or any encoder/touch input (first wake UI input is swallowed so hidden controls are not triggered accidentally)
     * Menu system that is navigated using the encoder or capacitive touch option
   * Capacitive Touch
     * FT6336G driver IC
@@ -269,7 +278,8 @@ This is the main ESP32 responsible for the system.
     * Meters for each input channel
     * Meters for the two output channels
     * Parametric EQ controls and curve display with an option to overlay the FFT onto the curve display
-    * Indicators and buttons for all signals in the Control/Status section
+    * Indicators and buttons for all signals in the Control/Status section (including `AMP ON` / `AMP OFF` / `AMP FAULT!` status driven by `STATUS_AMP_IN_RESET` and `STATUS_AMP_FAULT`)
+    * Configurable `Audio → Amp On` delay (`amp_on_delay_ms`, `0.0–10.0 s`) and `No Audio → Amp Off` delay (`amp_off_delay_sec`, `10 s–60 min` or `Never`) controls synced over `/ws`
     * CPU and memory usage monitor
   * WiFi Behavior
     * Default device name: `mason-preamp`
@@ -288,15 +298,15 @@ User settings are stored in ESP32 NVS (`Preferences`) from **Core 0** with write
 * **Input Mixer:** Per-input volume, pan, and mute state for Bluetooth, Analog, USB, and SPDIF.
 * **Parametric EQ:** Global EQ bypass flag, plus per-band enabled/bypass, filter type, frequency, gain, and Q for all 10 bands.
 * **Monitoring Preferences:** Selected FFT source and EQ curve FFT overlay toggle.
-* **Display:** LCD backlight brightness level.
+* **Display & Auto-Standby:** LCD backlight brightness level, audio-detected → amp ON delay (`amp_on_delay_ms`), and no-audio → amp OFF delay (`amp_off_delay_sec`).
 
 ### UI Tree
 
-Emerald/cyan dark pro-audio theme rendered on a full-screen 320x240 PSRAM sprite (`TFT_eSPI`), navigated via capacitive touch or rotary encoder + push switch (see [`tools/display_ui_preview.html`](tools/display_ui_preview.html) for an interactive simulator). Turning the encoder moves an **emerald outline** cursor across unselected controls; pressing selects/edits the control (filling it **solid emerald**).
+Emerald/cyan dark pro-audio theme rendered on a full-screen 320x240 PSRAM sprite (`TFT_eSPI`), navigated via capacitive touch or rotary encoder + push switch (see [`tools/display_ui_preview.html`](tools/display_ui_preview.html) for an interactive simulator). Frequently changing regions (live VU meters with real-time `36 dB/s` fall and `1 s` peak hold + `24 dB/s` release, FFT plots, and 1 Hz System sparklines) push only their changed sub-rectangles over SPI (~30 Hz) instead of redrawing the full display. Turning the encoder moves an **emerald outline** cursor across unselected controls; pressing selects/edits the control (filling it **solid emerald**).
 
 * **Top Status Strip (shared across all screens, full 320 px width):**
   * Device name (`mason-preamp`) on the left
-  * Hardware status badges on the right: `AMP FAULT` (solid red `AMP FAULT!` when active; bright green `AMP RST` during reset), `AMP CLIP/OTW` (solid amber `AMP CLIP/OTW!` when active), and `CODEC ERR` (solid red `CODEC ERR!` when active)
+  * Hardware status badges on the right: amplifier state badge (`AMP ON` solid emerald when active / not in reset; `AMP OFF` emerald text on dark background when in reset/standby; `AMP FAULT!` solid red when faulted), `AMP OKAY` (solid amber `AMP CLIP/OTW!` when active), and `CODEC OKAY` (solid red `CODEC ERR!` when active)
 * **Home (default dashboard):**
   * Left 50 px navigation sidebar (Home only): 5 tiles (`MIX`, `EQ`, `FFT`, `MTR`, `SYS`)
   * Center-top: passive 4-input vertical mini VU meters (`BT`, `ANA`, `USB`, `SPD`)
@@ -318,7 +328,8 @@ Emerald/cyan dark pro-audio theme rendered on a full-screen 320x240 PSRAM sprite
   * **System / Status:**
     * Side-by-side 60-second rolling sparkline graphs for CPU (`CPU0` / `CPU1` %) and RAM (`INT SRAM` / `EXT PSRAM` %)
     * LCD backlight brightness slider (`32 kHz` PWM)
-    * `AMP RESET` button (pulses `RESETn` 250 ms and flashes bright green `RESET SENT` briefly on press) and Wi-Fi IP address / uptime status box
+    * Configurable `AMP ON DELAY` (`0.0–10.0 s`, default `0.5 s`) and `AMP OFF DELAY` (`10 s–60 min` or `Never`, default `5 min`) timer cards with touch `−`/`+` buttons and rotary-encoder edit mode
+    * `AMP RESET` button (pulses `RESETn` 250 ms and flashes bright green `RESET SENT` briefly on press) and Wi-Fi IP address / uptime / audio-detect status box
 
 ### Audio Processing Block Diagram
 
@@ -384,7 +395,7 @@ flowchart LR
 * **Amplifier power-up sequence:** `GPIO 42` (`Amplifier Reset n`) has an external pull-down resistor that holds the amplifier safely in reset during boot.
   1. Configure `GPIO 42` as `OUTPUT` driven `LOW` immediately at boot.
   2. Initialize `I2S_NUM_0` (Codec full-duplex `RXTX_MODE`) and confirm clocks are running with silence on the DAC output.
-  3. Wait briefly for codec/rail settling (e.g., 50–100 ms), then drive `GPIO 42` `HIGH` to release the amplifier without a turn-on pop.
+  3. Wait briefly for codec/rail settling (e.g., 50–100 ms), then hold `GPIO 42` `LOW` in standby (`AMP OFF`) until audio is detected for `amp_on_delay_ms` (or drive `GPIO 42` `HIGH` immediately if `amp_off_delay_sec` is configured to `Never`).
 * **Unused Bluetooth I2S DOUT (`GPIO 8`):** Host `GPIO 8` (`Bluetooth I2S DOUT`) is intentionally wired to ESP32-BT `GPIO 14` (`I2S DIN`) for potential future bidirectional audio, but is currently unused. Configure Host `GPIO 8` as `OUTPUT` driven **`LOW`** (do not assign it to `I2S_NUM_1` TX); ESP32-BT keeps its internal pull-down enabled on `GPIO 14`.
 * **Encoder pull-ups:** `GPIO 1`, `GPIO 2`, and `GPIO 9` have external pull-ups. Disable internal pull-ups in `ESP32Encoder` (`ESP32Encoder::useInternalWeakPullResistors = puType::none;`).
 
