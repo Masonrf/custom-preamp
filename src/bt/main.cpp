@@ -11,6 +11,13 @@
 #include <atomic>
 #include <cstring>
 
+// Disable ResampleStream's internal out_buffer so AdaptiveResamplingStream's
+// internal ResampleStream never calls p_out->flush() on TransformationReader's
+// QueueStream (in audio-tools v1.3.0, QueueStream::flush() calls clear() and
+// wipes buffered audio on every 1024-byte flush). FormatConverterStream::begin()
+// still explicitly enables buffering on its own sampleRateConverter -> I2SStream.
+#define USE_RESAMPLE_BUFFER false
+
 #include "AudioTools.h"
 #include "AudioTools/Communication/A2DPStream.h"
 #include "AudioTools/Communication/AdaptiveResamplingStream.h"
@@ -35,7 +42,7 @@ A2DPStream                  g_a2dp;
 RingBuffer<uint8_t>         g_asrcRing{kAsrcRingBytes};
 MutexRecursiveRTOS          g_asrcMutex;
 SynchronizedBuffer<uint8_t> g_asrcSyncBuf{g_asrcRing, g_asrcMutex, true};
-AdaptiveResamplingStream    g_adaptive{g_asrcSyncBuf, 2.0f};
+AdaptiveResamplingStream    g_adaptive{g_asrcSyncBuf, 0.5f};
 I2SStream                   g_i2sOut;
 FormatConverterStream       g_converter{g_i2sOut};
 
@@ -250,10 +257,14 @@ void setup() {
     const AudioInfo inInfo(kDefaultBtRateHz, 2, 16);
     const AudioInfo outInfo(AUDIO_SAMPLE_RATE, AUDIO_CHANNELS, AUDIO_BITS_PER_SAMPLE);
 
-    g_adaptive.setStepRangePercent(2.0f);
+    // Critically-damped PID & ±0.5% range prevent bang-bang limit cycling (default p=0.005
+    // slams step_size rail-to-rail on small fill errors) and keep TransformationReader
+    // inside its 1% byte_factor_changed deadband (no dynamic read-buffer resizes).
+    g_adaptive.setStepRangePercent(0.5f);
     g_adaptive.setStartFillPercent(50.0f);
+    g_adaptive.setPIDParameters(0.00015f, 0.00001f, 0.00005f);
     g_adaptive.setMinRecalculateInterval(20);
-    g_adaptive.setMaxStepChangeRate(0.05f);
+    g_adaptive.setMaxStepChangeRate(0.01f);
     const bool asrcOk = g_adaptive.begin(inInfo);
 
     const bool convOk = g_converter.begin(inInfo, outInfo);

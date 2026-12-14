@@ -61,7 +61,7 @@ pio run -t clean
 These next sections describe what each processor and subsystem does.
 
 ## Libraries
-* Audio sources/sinks/processing/etc. - [Arduino Audio Tools](https://github.com/pschatzmann/arduino-audio-tools) (`v1.3.0` on `esp32-bt`; `SPDIF` branch on `esp32-host` for `SPDIFInputESP32`)
+* Audio sources/sinks/processing/etc. - [Arduino Audio Tools](https://github.com/pschatzmann/arduino-audio-tools) (`v1.3.0` on both `esp32-host` and `esp32-bt`; local `SPDIFInputESP32` derived from the `SPDIF` branch in `src/host/audio/spdif_input_esp32.*`)
 * Bluetooth audio - [ESP32-A2DP library](https://github.com/pschatzmann/ESP32-A2DP) (`v1.8.11`)
 * LCD Display - [TFT_eSPI](https://github.com/Bodmer/TFT_eSPI) (`v2.5.43`)
 * Capacitive Touch Panel - [bb_captouch](https://github.com/bitbank2/bb_captouch) (`v1.3.2`)
@@ -128,12 +128,11 @@ This is the main ESP32 responsible for the system.
         * No ASRC needed
     * USB
       * 96kHz/32 bit stereo input
-      * Using `USBStream` from audio tools
+      * Using `USBAudioStream` (`USBAudioDeviceESP32`) from audio tools `v1.3.0`
       * Use `AdaptiveResamplingStream` to handle clock drift between the USB host and the ESP32-Host I2S clock
     * SPDIF
-      * Input using audio tools `SPDIFInputESP32`
-        * Development class that may need additional testing
-      * Convert to 96kHz/32 bit and track external source clock drift using `AdaptiveResamplingStream`
+      * Input using local `SPDIFInputESP32` (`src/host/audio/spdif_input_esp32.*`, based on the audio tools `SPDIF` branch with RMT RX DMA on `GPIO 3`, full 24->32-bit stereo PCM output, parity/validity checks, and 32/44.1/48/88.2/96 kHz auto-lock)
+      * Convert to 96kHz/32 bit (`ResampleStream`) and track external source clock drift using `AdaptiveResamplingStream`
   * Output
     * Analog
       * To Codec via I2S
@@ -168,7 +167,8 @@ This is the main ESP32 responsible for the system.
   * Routing
     * A stream can be sent to multiple destinations using the `MultiOutput` class from audio tools
     * Multiple stream sources can be combined using the `InputMixer` class from audio tools
-      * Asynchronous inputs (`USB` and `SPDIF`) must never block `InputMixer`; disconnected, underrun, or unlocked inputs must supply zero-filled silence or be dynamically bypassed so active inputs never stall
+      * Asynchronous inputs (`USB` and `SPDIF`) must never block `InputMixer`; disconnected, underrun, or unlocked inputs supply zero-filled silence so active inputs never stall
+      * All 4 `InputMixer` channel weights remain locked equal (`1/4` = `-12.04 dB` fixed per-channel gain) to match the external `+12 dB` analog output preamp stage without level shifts when sources connect or mute
     * Audio tools `Pipeline` objects can be used to simplify routing between audio processing blocks in a chain by combining multiple blocks into a pipeline
   * Monitoring
     * All of these available on the LCD display and on the webserver
@@ -176,21 +176,20 @@ This is the main ESP32 responsible for the system.
       * Using the audio tools `VolumeMeter` class
       * Peak hold display with a `1 s` hold time
       * One meter for each input and output channel
+      * Output meter applies a `+12 dB` display offset (`OUTPUT_METER_OFFSET_DB`) to reflect the external `+12 dB` analog preamp stage on the codec output
     * FFT
       * Select between the 5 taps — Bluetooth, Analog, USB, SPDIF, and Output — using a lightweight FFT source mux gate controlled by an atomic `FftSource` enum
-      * Combine stereo channels to mono using audio tools `InputMerge`
+      * Combine stereo channels to mono using audio tools `ChannelFormatConverterStream` (`L/2 + R/2`)
       * Decimate the mono FFT tap from `96 kHz` to `48 kHz` using audio tools `ResampleStream`
-        * Set `step_size = 0.5`
-        * Placed after `InputMerge` so it only processes 1 channel
-      * One instance of `AudioRealFFT` from audio tools with FFT size `2048` at `48 kHz`
-        * `23.44 Hz` raw bin spacing
-        * ~23.4 frames/s natural update rate
-        * ~1.2 ms compute time and ~32–48 KB RAM
-        * `2048`-pt is the default for responsive frame rate (~23.4 fps) and low compute time (`4096`-pt is also viable in PSRAM if finer low-frequency resolution is needed)
-      * Monitoring only: compute magnitude in dB per bin and discard phase information
-      * Average into 64 logarithmically spaced frequency bins once inside the shared FFT/monitoring processor
-        * Publish the 64-bin array to a double-buffered, lock-free telemetry snapshot
-        * Both the LCD and webserver must read directly from this precomputed 64-bin snapshot
+        * `step_size = 2.0` (`96000 / 48000`)
+        * Placed after `ChannelFormatConverterStream` so it only processes 1 channel
+      * One instance of `AudioRealFFT` from audio tools with FFT size `4096` at `48 kHz` and a `BufferedWindow`-cached Kaiser-Bessel ($\beta = 13.5$, ~`-103 dB` sidelobes) window
+        * `11.72 Hz` raw bin spacing
+        * Captures contiguous 4096-sample windows at ~10 frames/s (matched to the 10 Hz LCD FFT push & WebSocket telemetry rate, keeping Core 0 CPU usage low; 64 KB capture buffer in Octal PSRAM)
+      * Monitoring only: compute magnitude in dB per bin (`-100..0 dBFS`, applying `+12 dB` `OUTPUT_METER_OFFSET_DB` on the `Output` tap to match the external analog preamp) and discard phase information
+      * Average into 32 logarithmically spaced frequency bins once inside the shared FFT/monitoring processor
+        * Publish the 32-bin array to a double-buffered, lock-free telemetry snapshot
+        * Both the LCD and webserver must read directly from this precomputed 32-bin snapshot
         * Neither the webserver nor the LCD should independently compute dB magnitudes or logarithmic bin averaging
 * Control/Status
   * Audio Input Detection & Auto-Standby
@@ -228,7 +227,7 @@ This is the main ESP32 responsible for the system.
       * Color order: `TFT_RGB`
       * Display inversion: `OFF` via `TFT_INVERSION_OFF`
       * Hardware SPI bus: 4-line SPI on `FSPI` / `SPI2` using the `RS` pin for D/C
-      * SPI write clock: start at `10 MHz` per ILI9341V datasheet `100 ns` max write cycle
+      * SPI write clock: `20 MHz`
       * SPI read clock: `6.67 MHz` per datasheet `150 ns` read cycle
     * Backlight PWM
       * Active HIGH polarity
@@ -310,7 +309,7 @@ Emerald/cyan dark pro-audio theme rendered on a full-screen 320x240 PSRAM sprite
 * **Home (default dashboard):**
   * Left 50 px navigation sidebar (Home only): 5 tiles (`MIX`, `EQ`, `FFT`, `MTR`, `SYS`)
   * Center-top: passive 4-input vertical mini VU meters (`BT`, `ANA`, `USB`, `SPD`)
-  * Center-bottom: `SPECTRUM OUT` live 64-bin mini FFT (`20`, `100`, `300`, `1k`, `3k`, `10k`, `20k` log axis); tapping or pressing overlays the EQ curve directly onto the FFT
+  * Center-bottom: `SPECTRUM OUT` live 32-bin mini FFT (`20`, `100`, `300`, `1k`, `3k`, `10k`, `20k` log axis); tapping or pressing overlays the EQ curve directly onto the FFT
   * Right column: vertical Output L/R peak-hold VU meters, vertical Master Volume fader (to the right of the VU meters), and Master `MUTE` button
   * Default encoder cursor starts **unselected** on the Master Volume slider (emerald outline); press to select (solid emerald) and turn to adjust volume, press again to deselect and navigate
 * **Subpages (full 320 px width, no sidebar; `< Back` button and page title directly below the top status strip):**
@@ -322,11 +321,11 @@ Emerald/cyan dark pro-audio theme rendered on a full-screen 320x240 PSRAM sprite
     * 10-band selector strip (`1`–`10`) and band parameter card with filter `TYPE` (`Peak`, `Low Shelf`, `High Shelf`, `Low Pass`, `High Pass`, `Notch`, `All Pass`), `FREQ`, `GAIN`, `Q` tiles, and touch `−`/`+` step buttons
     * 2-level encoder navigation: Level 1 selects `< Back`, `FFT`, `EQ`, or Band `1`–`10`; pressing a band enters Level 2 (`TYPE`, `FREQ`, `GAIN`, `Q`, and band-exit stop)
   * **Spectrum (FFT):**
-    * 5 source tap pills (`BT`, `ANA`, `USB`, `SPD`, `OUT`) above a full-height 64-bin log `AudioRealFFT` view with log-spaced ticks and gridlines (`20`, `50`, `100`, `200`, `500`, `1k`, `2k`, `5k`, `10k`, `20k`)
+    * 5 source tap pills (`BT`, `ANA`, `USB`, `SPD`, `OUT`) above a full-height 32-bin log `AudioRealFFT` view with log-spaced ticks and gridlines (`20`, `50`, `100`, `200`, `500`, `1k`, `2k`, `5k`, `10k`, `20k`)
   * **Meters:**
     * Calibrated 10-channel tall vertical peak-hold VU meter bridge (`BT`, `ANA`, `USB`, `SPD` inputs separated by a divider from `OUT` L/R)
   * **System / Status:**
-    * Side-by-side 60-second rolling sparkline graphs for CPU (`CPU0` / `CPU1` %) and RAM (`INT SRAM` / `EXT PSRAM` %)
+    * Side-by-side 60-second rolling sparkline graphs for CPU (`CPU0` / `CPU1` %) and RAM (`SRAM` / `PSRAM` %)
     * LCD backlight brightness slider (`32 kHz` PWM)
     * Configurable `AMP ON DELAY` (`0.0–10.0 s`, default `0.5 s`) and `AMP OFF DELAY` (`10 s–60 min` or `Never`, default `5 min`) timer cards with touch `−`/`+` buttons and rotary-encoder edit mode
     * `AMP RESET` button (pulses `RESETn` 250 ms and flashes bright green `RESET SENT` briefly on press) and Wi-Fi IP address / uptime / audio-detect status box
@@ -375,7 +374,7 @@ flowchart LR
         TAP_USB -.-> FFT_SEL
         TAP_SPDIF -.-> FFT_SEL
         TAP_OUT -.-> FFT_SEL
-        FFT_SEL --> MERGE["InputMerge (L+R)"] --> DECIM["ResampleStream<br/>(96k -> 48k Mono)"] --> FFT["Low-Priority FFT Task<br/>AudioRealFFT (2048-pt) -> 64 Log dB Bins"]
+        FFT_SEL --> MERGE["ChannelFormatConverterStream<br/>(Stereo -> Mono)"] --> DECIM["ResampleStream<br/>(96k -> 48k Mono)"] --> FFT["Low-Priority FFT Task<br/>AudioRealFFT (4096-pt) -> 32 Log dB Bins"]
     end
 ```
 
@@ -400,8 +399,8 @@ flowchart LR
 * **Encoder pull-ups:** `GPIO 1`, `GPIO 2`, and `GPIO 9` have external pull-ups. Disable internal pull-ups in `ESP32Encoder` (`ESP32Encoder::useInternalWeakPullResistors = puType::none;`).
 
 ### Core Assignment
-* **Core 1 (Real-Time Audio):** Runs the 96 kHz / 32-bit audio task at high FreeRTOS priority (`I2S_NUM_0` Codec RX/TX, `I2S_NUM_1` BT RX, `USBStream`, `SPDIFInputESP32` RMT decoding, `AdaptiveResamplingStream`s, `InputMixer`, EQ auto pre-gain, 10-band TPT SVF EQ, master `VolumeStream`, `VolumeMeter`s, and copying decimated 48 kHz mono samples into a lock-free ring/double buffer for FFT).
-* **Core 0 (System / Comms / UI / Monitoring):** Runs Wi-Fi/AP + captive portal DNS, `esp_http_server` (own Core 0 httpd FreeRTOS task via `config.core_id = 0`), a **low-priority FFT task** (`AudioRealFFT` 2048-pt + 64-bin log-dB reduction into the shared snapshot so the ~1.2 ms FFT burst never jitters Core 1), LCD rendering (`TFT_eSPI`), capacitive touch (`bb_captouch`), rotary encoder/button polling (`ESP32Encoder` + `Bounce2`), Control/Status GPIO & amp fault-retry monitoring, and debounced NVS persistence. Shared parameters are passed to Core 1 via lock-free atomics / double-buffered structs.
+* **Core 1 (Real-Time Audio):** Runs the 96 kHz / 32-bit audio task at high FreeRTOS priority (`I2S_NUM_0` Codec RX/TX, `I2S_NUM_1` BT RX, non-blocking reads from USB and S/PDIF `AdaptiveResamplingStream`s, per-input `VolumeStream`s + `InputMixer<int32_t>`, EQ auto pre-gain, 10-band TPT SVF EQ, master `VolumeStream`, and lock-free double-buffered handoff of BT/Analog/Output blocks to Core 0 metering and decimated 48 kHz mono FFT).
+* **Core 0 (System / Comms / UI / Monitoring):** Runs USB (`USBAudioStream` + USB-OTG ISR -> `ResampleStream` -> `AdaptiveResamplingStream`) and S/PDIF (`SPDIFInputESP32` RMT BMC decoder -> `ResampleStream` -> `AdaptiveResamplingStream`) feed tasks, `VolumeMeter` metering & per-source audio detection (USB/S/PDIF inline in their Core 0 feed tasks; BT/Analog/Output in `meter_core0`), Wi-Fi/AP + captive portal DNS, `esp_http_server` (own Core 0 httpd FreeRTOS task via `config.core_id = 0`), a **low-priority FFT task** (`AudioRealFFT` 4096-pt + 32-bin log-dB reduction into the shared snapshot so the FFT burst never jitters Core 1), LCD rendering (`TFT_eSPI`), capacitive touch (`bb_captouch`), rotary encoder/button polling (`ESP32Encoder` + `Bounce2`), Control/Status GPIO & amp fault-retry monitoring, and debounced NVS persistence. Shared parameters are passed to Core 1 via lock-free atomics / double-buffered structs.
 
 
 ### Pinout

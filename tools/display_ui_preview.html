@@ -124,7 +124,7 @@
 const SCREENS = [
   {
     id: 'home', label: 'Home',
-    desc: 'Compact 4-input vertical meters box (top-center, opens Meters), live 64-bin FFT with tap-to-overlay EQ curve (bottom-center), left 50 px sidebar, and right-hand Output L/R VU meters + Master Volume fader + MUTE pill.',
+    desc: 'Compact 4-input vertical meters box (top-center, opens Meters), live 32-bin FFT with tap-to-overlay EQ curve (bottom-center), left 50 px sidebar, and right-hand Output L/R VU meters + Master Volume fader + MUTE pill.',
     bullets: [
       'Default: turning adjusts Master Volume directly; pressing enters Focus Mode.',
       'Focus Mode turns the active item solid emerald: MIX, EQ, FFT, MTR, SYS, Input Meters (-> Meters), Spectrum (+EQ overlay), MUTE, and VOL (returns to Volume Mode).'
@@ -150,7 +150,7 @@ const SCREENS = [
   },
   {
     id: 'spectrum', label: 'Spectrum (FFT)',
-    desc: 'Full-width 64-bin log spectrum analyzer (20 Hz–20 kHz) with 5 source tap pills.',
+    desc: 'Full-width 32-bin log spectrum analyzer (20 Hz–20 kHz) with 5 source tap pills.',
     bullets: [
       'Turn moves solid emerald focus across < Back and BT / ANA / USB / SPD / OUT without clobbering the active tap.',
       'Press selects the focused tap or returns Home from < Back.'
@@ -165,7 +165,7 @@ const SCREENS = [
   },
   {
     id: 'system', label: 'System / Status',
-    desc: '60-second rolling CPU (CPU0 / CPU1) and RAM (INT SRAM / EXT PSRAM) sparkline graphs, LCD backlight slider, configurable AMP ON / AMP OFF audio-detection delays, AMP RESET button, and Wi-Fi IP / uptime box.',
+    desc: '60-second rolling CPU (CPU0 / CPU1) and RAM (SRAM / PSRAM) sparkline graphs, LCD backlight slider, configurable AMP ON / AMP OFF audio-detection delays, AMP RESET button, and Wi-Fi IP / uptime box.',
     bullets: [
       'Turn across < Back, LCD Backlight, AMP ON DELAY, AMP OFF DELAY, and AMP RESET (focused control shows an emerald outline; pressing enters solid emerald edit mode).',
       'Use − / + touch buttons or press + turn to adjust AMP ON (0.0–10.0 s) and AMP OFF (10 s–60 min, Never).',
@@ -240,8 +240,8 @@ const state = {
   inputs: [
     { name: 'BT',  db: -4.0,  pan:   0, muted: false, active: true,  badge: 'LIVE' },
     { name: 'ANA', db: -12.0, pan: -20, muted: false, active: true,  badge: 'JACK IN' },
-    { name: 'USB', db: -6.0,  pan:  15, muted: false, active: false, badge: 'PEND' },
-    { name: 'SPD', db: -24.0, pan:   0, muted: true,  active: false, badge: 'PEND' },
+    { name: 'USB', db: -6.0,  pan:  15, muted: false, active: true,  badge: 'STREAM' },
+    { name: 'SPD', db: -8.0,  pan:   0, muted: false, active: true,  badge: 'LOCKED' },
   ],
   meters: [
     { l: -18, r: -19, pl: -12, pr: -13 },
@@ -250,8 +250,8 @@ const state = {
     { l: -80, r: -80, pl: -80, pr: -80 },
     { l: -15, r: -16, pl: -9,  pr: -10 },
   ],
-  fft: new Float32Array(64).fill(-65),
-  fftPeak: new Float32Array(64).fill(-60),
+  fft: new Float32Array(32).fill(-65),
+  fftPeak: new Float32Array(32).fill(-60),
   t: 0,
   histAccum: 0,
 };
@@ -390,7 +390,13 @@ function stepSim(dt) {
         tl = -38 + groove * 14 + shimmer * 5 + g;
         tr = -39 + groove * 13 + shimmer * 5 + g;
       } else if (i === 2 && !state.inputs[2].muted) {
-        tl = -73 + Math.sin(t * 3) * 2; tr = -73 + Math.cos(t * 3) * 2;
+        const g = state.inputs[2].db * 0.35;
+        tl = -28 + beat * 14 + shimmer * 6 + g + Math.sin(t * 13) * 2;
+        tr = -29 + beat * 13 + shimmer * 5.5 + g + Math.cos(t * 11) * 2;
+      } else if (i === 3 && !state.inputs[3].muted) {
+        const g = state.inputs[3].db * 0.35;
+        tl = -34 + groove * 12 + shimmer * 4 + g + Math.sin(t * 9) * 2;
+        tr = -35 + groove * 11.5 + shimmer * 4.5 + g + Math.cos(t * 8) * 2;
       } else if (i === 4 && !state.muted) {
         const vo = state.masterVolDb * 0.45;
         tl = Math.max(-80, Math.min(-1, -17 + beat * 15 + groove * 5 + vo + Math.sin(t * 19) * 2));
@@ -398,28 +404,28 @@ function stepSim(dt) {
       }
     }
     const m = state.meters[i];
-    const dec = 28 * dt;
+    const dec = 240 * dt;
     m.l = tl > m.l ? m.l + (tl - m.l) * 0.55 : Math.max(-80, m.l - dec);
     m.r = tr > m.r ? m.r + (tr - m.r) * 0.55 : Math.max(-80, m.r - dec);
     m.pl = m.l >= m.pl ? m.l : Math.max(m.l, m.pl - 7 * dt);
     m.pr = m.r >= m.pr ? m.r : Math.max(m.r, m.pr - 7 * dt);
   }
 
-  for (let b = 0; b < 64; b++) {
-    let tgt = -78;
+  for (let b = 0; b < 32; b++) {
+    let tgt = -98;
     if (state.audioSim && !(state.fftSource === 4 && state.muted)) {
-      const x = b / 63;
-      const bass = Math.exp(-Math.pow((x - 0.14) / 0.12, 2)) * (26 + beat * 28);
-      const mid  = Math.exp(-Math.pow((x - 0.44) / 0.18, 2)) * (18 + groove * 18);
-      const hi   = Math.exp(-Math.pow((x - 0.74) / 0.16, 2)) * (12 + shimmer * 16);
-      const rip  = Math.sin(b * 0.65 + t * 7.5) * 4.5 + Math.cos(b * 1.1 - t * 5.2) * 3;
+      const x = b / 31;
+      const bass = Math.exp(-Math.pow((x - 0.14) / 0.12, 2)) * (32 + beat * 35);
+      const mid  = Math.exp(-Math.pow((x - 0.44) / 0.18, 2)) * (22 + groove * 22);
+      const hi   = Math.exp(-Math.pow((x - 0.74) / 0.16, 2)) * (15 + shimmer * 19);
+      const rip  = Math.sin(b * 0.65 + t * 7.5) * 5.0 + Math.cos(b * 1.1 - t * 5.2) * 3.2;
       const eqB  = (state.fftSource === 4 && state.eqOn) ? evalEqCurve(x) * 0.65 : 0;
       const sc   = state.fftSource === 1 ? 0.55 : (state.fftSource === 2 || state.fftSource === 3 ? 0.08 : 1.0);
-      tgt = -74 + (bass + mid + hi + rip) * sc + eqB;
+      tgt = -92 + (bass + mid + hi + rip) * sc + eqB;
     }
-    tgt = Math.max(-80, Math.min(-2, tgt));
-    state.fft[b] = tgt > state.fft[b] ? state.fft[b] + (tgt - state.fft[b]) * 0.45 : Math.max(-80, state.fft[b] - 24 * dt);
-    state.fftPeak[b] = state.fft[b] >= state.fftPeak[b] ? state.fft[b] : Math.max(state.fft[b], state.fftPeak[b] - 8 * dt);
+    tgt = Math.max(-100, Math.min(-2, tgt));
+    state.fft[b] = tgt > state.fft[b] ? state.fft[b] + (tgt - state.fft[b]) * 0.45 : Math.max(-100, state.fft[b] - 240 * dt);
+    state.fftPeak[b] = state.fft[b] >= state.fftPeak[b] ? state.fft[b] : Math.max(state.fft[b], state.fftPeak[b] - 24 * dt);
   }
 
   state.histAccum += dt;
@@ -459,6 +465,7 @@ function pill(ctx, x, y, w, h, label, bg, fg, border = null, font = 'bold 7.5px 
   txt(ctx, label, x + w / 2, y + h / 2 + 0.5, font, fg, 'center', 'middle');
 }
 function dbNorm(db) { return Math.max(0, Math.min(1, (db + 80) / 80)); }
+function fftDbNorm(db) { return Math.max(0, Math.min(1, (db + 100) / 100)); }
 
 function drawVerticalMeter(ctx, x, y, w, h, db, peakDb, trackCol = P.track) {
   fillRR(ctx, x, y, w, h, 2, trackCol);
@@ -687,14 +694,14 @@ function drawHome(ctx, canvas, interactive) {
     const tx = gx + (Math.log10(hz / 20) / 3) * gw;
     ctx.beginPath(); ctx.moveTo(tx, gy); ctx.lineTo(tx, gy + gh); ctx.stroke();
   });
-  const bw = gw / 64;
-  for (let b = 0; b < 64; b++) {
-    const h = dbNorm(state.fft[b]) * gh;
+  const bw = gw / 32;
+  for (let b = 0; b < 32; b++) {
+    const h = fftDbNorm(state.fft[b]) * gh;
     ctx.fillStyle = P.fftBar;
-    ctx.fillRect(gx + b * bw, gy + gh - h, Math.max(1.5, bw - 0.8), h);
-    const ph = dbNorm(state.fftPeak[b]) * gh;
+    ctx.fillRect(gx + b * bw, gy + gh - h, Math.max(2, bw - 1), h);
+    const ph = fftDbNorm(state.fftPeak[b]) * gh;
     ctx.fillStyle = P.emerald;
-    ctx.fillRect(gx + b * bw, gy + gh - ph - 1, Math.max(1.5, bw - 0.8), 1.4);
+    ctx.fillRect(gx + b * bw, gy + gh - ph - 1, Math.max(2, bw - 1), 1.4);
   }
   if (state.homeEqOverlay) drawEqCurvePath(ctx, gx, gy, gw, gh, false, true);
   [
@@ -766,7 +773,7 @@ function drawInputs(ctx, canvas, interactive) {
     txt(ctx, inp.name, x + 36, 52.5, 'bold 11px sans-serif', inBox ? P.darkText : (boxFoc ? P.emerald : (inp.muted ? P.muted : P.text)), 'center');
 
     const bTxt = i === 1 ? (state.analogJack ? 'JACK IN' : 'OPEN') : inp.badge;
-    const bAct = i === 0 || (i === 1 && state.analogJack);
+    const bAct = i === 1 ? state.analogJack : inp.active;
     pill(ctx, x + 10, 61, 52, 11, bTxt, bAct ? P.cardHi : P.track, bAct ? P.emerald : P.muted, P.border, 'bold 6.5px ui-monospace, monospace');
 
     drawVerticalFader(ctx, x + 15, 75, 8, 79, inp.muted ? 0 : dbNorm(inp.db), inp.muted ? P.red : P.emerald, volFoc, volEdit);
@@ -821,11 +828,11 @@ function drawEqualizer(ctx, canvas, interactive) {
   for (let r = 1; r <= 3; r++) { ctx.beginPath(); ctx.moveTo(gx, gy + (gh * r) / 4); ctx.lineTo(gx + gw, gy + (gh * r) / 4); ctx.stroke(); }
   for (let c = 1; c <= 4; c++) { ctx.beginPath(); ctx.moveTo(gx + (gw * c) / 5, gy); ctx.lineTo(gx + (gw * c) / 5, gy + gh); ctx.stroke(); }
   if (state.eqFftOverlay) {
-    const bw = gw / 64;
-    for (let b = 0; b < 64; b++) {
-      const h = dbNorm(state.fft[b]) * gh * 0.88;
+    const bw = gw / 32;
+    for (let b = 0; b < 32; b++) {
+      const h = fftDbNorm(state.fft[b]) * gh * 0.88;
       ctx.fillStyle = 'rgba(6,182,212,0.22)';
-      ctx.fillRect(gx + b * bw, gy + gh - h, Math.max(1.8, bw - 1), h);
+      ctx.fillRect(gx + b * bw, gy + gh - h, Math.max(2, bw - 1), h);
     }
   }
   drawEqCurvePath(ctx, gx, gy, gw, gh, true, false);
@@ -949,11 +956,11 @@ function drawSpectrum(ctx, canvas, interactive) {
     const tx = gx + (Math.log10(fTicks[i].hz / 20) / 3) * gw;
     ctx.beginPath(); ctx.moveTo(tx, gy); ctx.lineTo(tx, gy + gh); ctx.stroke();
   }
-  const bw = gw / 64;
-  for (let b = 0; b < 64; b++) {
-    const h = dbNorm(state.fft[b]) * gh;
+  const bw = gw / 32;
+  for (let b = 0; b < 32; b++) {
+    const h = fftDbNorm(state.fft[b]) * gh;
     ctx.fillStyle = P.fftBar; ctx.fillRect(gx + b * bw, gy + gh - h, Math.max(2.2, bw - 1), h);
-    const ph = dbNorm(state.fftPeak[b]) * gh;
+    const ph = fftDbNorm(state.fftPeak[b]) * gh;
     ctx.fillStyle = P.text; ctx.fillRect(gx + b * bw, gy + gh - ph - 1.5, Math.max(2.2, bw - 1), 1.5);
   }
   fTicks.forEach((tk, i) => {
@@ -1006,10 +1013,10 @@ function drawSystem(ctx, canvas, interactive) {
     { data: histCpu0, color: P.cyan,    fill: null },
   ]);
 
-  // Shared INT SRAM + EXT PSRAM graph
+  // Shared SRAM + PSRAM graph
   fillRR(ctx, 163, 42, 149, 72, 6, P.card, P.border);
-  txt(ctx, `INT SRAM:${Math.round(sr)}%`, 167, 50, 'bold 6.5px ui-monospace, monospace', P.amber, 'left');
-  txt(ctx, `EXT PSRAM:${Math.round(ps)}%`, 308, 50, 'bold 6.5px ui-monospace, monospace', P.cyan, 'right');
+  txt(ctx, `SRAM:${Math.round(sr)}%`, 169, 50, 'bold 7.5px ui-monospace, monospace', P.amber, 'left');
+  txt(ctx, `PSRAM:${Math.round(ps)}%`, 306, 50, 'bold 7.5px ui-monospace, monospace', P.cyan, 'right');
   drawSparkline(ctx, 169, 57, 137, 52, [
     { data: histSram,  color: P.amber, fill: P.amberDim },
     { data: histPsram, color: P.cyan,  fill: null },

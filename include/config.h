@@ -29,9 +29,11 @@ constexpr float    EQ_Q_MAX                  = 10.0f;
 // --- Monitoring: Meters & FFT ---
 constexpr uint8_t  METER_CHANNEL_COUNT       = 10;      // 4 stereo inputs + 1 stereo output
 constexpr uint32_t METER_PEAK_HOLD_MS        = 1000;
+constexpr float    OUTPUT_METER_OFFSET_DB    = 12.0f;   // External +12 dB analog preamp stage after codec DAC
 constexpr uint32_t FFT_SAMPLE_RATE           = 48000;   // Decimated 2:1 from 96 kHz mono
-constexpr uint16_t FFT_SIZE                  = 2048;
-constexpr uint8_t  FFT_LOG_BINS              = 64;
+constexpr uint16_t FFT_SIZE                  = 4096;
+constexpr uint8_t  FFT_LOG_BINS              = 32;
+constexpr float    FFT_FLOOR_DB              = -100.0f; // FFT display & snapshot floor (dBFS)
 constexpr uint32_t TELEMETRY_INTERVAL_MS     = 100;     // 10 Hz WebSocket binary telemetry
 
 // --- Display (ILI9341V) & Backlight PWM ---

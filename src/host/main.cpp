@@ -34,14 +34,18 @@ void setup() {
                   static_cast<unsigned long>(ESP.getPsramSize()),
                   heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
 
-    // 1. Load persisted user settings (backlight, amp on/off delays, master volume) on Core 0
+    // 1. Load persisted user settings (backlight, amp on/off delays, master & input mix) on Core 0
     g_settings.begin();
     const UserSettings& cfg = g_settings.get();
     g_hw.setAmpOnDelayMs(cfg.ampOnDelayMs);
     g_hw.setAmpOffDelaySec(cfg.ampOffDelaySec);
     g_audio.setMasterVolume(cfg.masterVolDb, cfg.masterMuted);
+    for (uint8_t i = 0; i < AUDIO_INPUT_COUNT; ++i) {
+        g_audio.setInputMix(i, cfg.inputVolDb[i], cfg.inputPan[i], cfg.inputMuted[i]);
+    }
+    g_audio.setFftSource(cfg.fftSource);
 
-    // 2. Initialize Codec (I2S_NUM_0) and Bluetooth (I2S_NUM_1) leaders and prime DAC silence
+    // 2. Initialize all 4 audio inputs (Codec I2S0, BT I2S1, USB UAC1, S/PDIF RMT) and prime DAC silence
     if (g_audio.begin()) {
         // 3. Start Core 1 real-time audio passthrough & per-source detection task
         g_audio.startTask();
@@ -62,17 +66,28 @@ void setup() {
 
 void loop() {
     static bool reportedStreaming = false;
-    vTaskDelay(pdMS_TO_TICKS(2000));
+    vTaskDelay(pdMS_TO_TICKS(3000));
 
     if (!reportedStreaming) {
         const uint32_t blocks = g_audio.blocksTransferred();
         if (blocks > 50) {
             reportedStreaming = true;
             const BoardStatus st = g_hw.status();
-            Serial.printf("[AUDIO] Pipeline active (%lu blocks, amp=%s, srcMask=0x%02X, Free SRAM=%zu B, Free PSRAM=%lu B)\n",
+            const UsbDiagStats ud = g_audio.usbDiagStats();
+            Serial.printf("[AUDIO] Pipeline active (%lu blocks, cpu0=%u%% cpu1=%u%%, amp=%s, srcMask=0x%02X, usb=%s/%luHz fill=%.1f%% uflow=%lu, spdif=%s/%luHz, fft=%lu frm/%lu us, Free SRAM=%zu B, Free PSRAM=%lu B)\n",
                           static_cast<unsigned long>(blocks),
+                          static_cast<unsigned>(g_ui.cpu0Percent()),
+                          static_cast<unsigned>(g_ui.cpu1Percent()),
                           st.ampFault ? "FAULT" : (st.ampInReset ? "OFF" : "ON"),
                           static_cast<unsigned>(st.audioSourceMask),
+                          g_audio.isUsbStreaming() ? "STREAM" : (g_audio.isUsbMounted() ? "MOUNT" : "IDLE"),
+                          static_cast<unsigned long>(g_audio.usbSampleRateHz()),
+                          ud.asrcLevelPct,
+                          static_cast<unsigned long>(ud.asrcUnderflows),
+                          g_audio.isSpdifLocked() ? "LOCK" : "UNLOCK",
+                          static_cast<unsigned long>(g_audio.spdifSampleRateHz()),
+                          static_cast<unsigned long>(g_audio.fftFrameCount()),
+                          static_cast<unsigned long>(g_audio.fftLastComputeUs()),
                           heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
                           static_cast<unsigned long>(ESP.getFreePsram()));
         }

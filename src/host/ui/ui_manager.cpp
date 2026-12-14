@@ -38,6 +38,7 @@ constexpr uint16_t COL_EMERALD     = rgb565(16, 185, 129);  // #10B981 solid foc
 constexpr uint16_t COL_EMERALD_DIM = rgb565(14, 62, 52);    // #0E3E34 graph area fill
 constexpr uint16_t COL_GREEN_FLASH = rgb565(34, 197, 94);   // #22C55E bright confirmation flash
 constexpr uint16_t COL_CYAN        = rgb565(6, 182, 212);   // #06B6D4 secondary accent / C0 / FFT
+constexpr uint16_t COL_CYAN_BAR    = rgb565(10, 114, 136);  // #0A7288 blended 58% cyan FFT bar fill
 constexpr uint16_t COL_BLUE        = rgb565(56, 165, 255);  // #38A5FF FFT ON indicator
 constexpr uint16_t COL_ORANGE      = rgb565(251, 146, 60);  // #FB923C EQ ON indicator
 constexpr uint16_t COL_CYAN_DIM    = rgb565(12, 58, 72);    // #0C3A48 subtle FFT baseline
@@ -49,10 +50,11 @@ constexpr uint16_t COL_MUTED       = rgb565(122, 150, 168); // #7A96A8 secondary
 constexpr uint16_t COL_DARK_TEXT   = rgb565(4, 24, 18);     // #041812 dark text on emerald/amber
 
 constexpr float    kMeterFloorDb          = -80.0f;
-constexpr float    kMeterFallDbPerSec     = 36.0f;  // Real-time bargraph decay rate (dB/s)
+constexpr float    kMeterFallDbPerSec     = 240.0f; // Real-time bargraph decay rate (dB/s)
 constexpr float    kPeakReleaseDbPerSec   = 24.0f;  // Smooth peak-hold release after 1 s hold (dB/s)
-constexpr float    kMeterRedrawEpsDb      = 0.25f;  // Minimum dB change to push a partial meter region
-constexpr uint32_t kLiveRefreshIntervalMs = 33u;    // ~30 Hz partial-region meter / FFT refresh
+constexpr float    kMeterRedrawEpsDb      = 1.0f;   // Minimum dB change to push a partial meter region (~1 px)
+constexpr uint32_t kLiveRefreshIntervalMs = 50u;    // 20 Hz partial-region meter refresh
+constexpr uint32_t kFftPushIntervalMs     = 100u;   // 10 Hz FFT SPI push (matches 10 Hz WS, saves ~50% Core 0 SPI load)
 constexpr uint32_t kAmpResetFlashMs       = 900u;
 
 constexpr const char* kSidebarLabels[5]   = {"MIX", "EQ", "FFT", "MTR", "SYS"};
@@ -218,15 +220,22 @@ inline bool meterPairChanged(float l, float r, float pkL, float pkR,
            fabsf(pkR - prevPkR) >= kMeterRedrawEpsDb;
 }
 
-float abs32ToDb(uint32_t peakAbs) {
+float abs32ToDb(uint32_t peakAbs, float offsetDb = 0.0f) {
     if (peakAbs == 0u) return kMeterFloorDb;
     const float norm = static_cast<float>(peakAbs) / 2147483648.0f;
-    const float db = 20.0f * log10f(norm);
+    const float db = 20.0f * log10f(norm) + offsetDb;
     return (db < kMeterFloorDb) ? kMeterFloorDb : (db > 0.0f ? 0.0f : db);
 }
 
 float dbToNorm01(float db) {
     float n = (db - kMeterFloorDb) / (0.0f - kMeterFloorDb);
+    if (n < 0.0f) n = 0.0f;
+    if (n > 1.0f) n = 1.0f;
+    return n;
+}
+
+float fftDbToNorm01(float db) {
+    float n = (db - FFT_FLOOR_DB) / (0.0f - FFT_FLOOR_DB);
     if (n < 0.0f) n = 0.0f;
     if (n > 1.0f) n = 1.0f;
     return n;
@@ -273,16 +282,28 @@ bool UiManager::begin(BoardHw& hw, AudioEngine& audio, SettingsStore& settings) 
     appliedBacklightPct_ = static_cast<float>(backlightPct_);
     masterVolDb_         = SettingsStore::clampVolumeDb(settings_->get().masterVolDb);
     masterMuted_         = settings_->get().masterMuted;
+    fftSourceIdx_        = static_cast<uint8_t>(settings_->get().fftSource);
+    eqFftOverlay_        = settings_->get().eqFftOverlay;
     displayAwake_        = true;
     const uint32_t nowMs = millis();
     lastDisplayActivityMs_ = nowMs;
     lastBacklightTickMs_   = nowMs;
     lastMeterUpdateMs_     = nowMs;
+    lastFftUpdateMs_       = nowMs;
+    for (uint8_t b = 0; b < FFT_LOG_BINS; ++b) {
+        fftDispDb_[b]   = FFT_FLOOR_DB;
+        fftPeakDb_[b]   = FFT_FLOOR_DB;
+        fftTargetDb_[b] = static_cast<int8_t>(FFT_FLOOR_DB);
+    }
 
-    // Sync initial master volume, per-input mute states, and jack status to Core 1 AudioEngine
+    // Sync initial master volume, per-input mix states, FFT tap (loaded from NVS), and jack status to AudioEngine
     audio_->setMasterVolume(masterVolDb_, masterMuted_);
+    audio_->setFftSource(static_cast<FftSource>(fftSourceIdx_));
     for (uint8_t i = 0; i < kInputCount; ++i) {
-        audio_->setInputMuted(i, inputMuted_[i]);
+        inputVolDb_[i] = SettingsStore::clampVolumeDb(settings_->get().inputVolDb[i]);
+        inputPan_[i]   = SettingsStore::clampPanPct(settings_->get().inputPan[i]);
+        inputMuted_[i] = settings_->get().inputMuted[i];
+        audio_->setInputMix(i, inputVolDb_[i], inputPan_[i], inputMuted_[i]);
     }
     audio_->setAnalogJackConnected(hw_->status().analogJack);
 
@@ -486,15 +507,25 @@ void UiManager::taskLoop() {
     for (;;) {
         const uint32_t nowMs = millis();
 
-        // 1. Update live per-source audio meters & audio detection from AudioEngine -> BoardHw
+        // 1. Update live per-source audio meters, audio detection, and 64-bin FFT display
         updateAudioMeters(nowMs);
+        updateFftDisplay(nowMs);
 
         // 2. Poll encoder, push switch, hardware status pins, and amp standby/fault FSM on Core 0
         hw_->update();
         const BoardStatus st = hw_->status();
         audio_->setAnalogJackConnected(st.analogJack);
-        if (statusChanged(st, lastRenderedStatus_)) {
+        const bool usbMounted   = audio_->isUsbMounted();
+        const bool usbStreaming = audio_->isUsbStreaming();
+        const bool spdifLocked  = audio_->isSpdifLocked();
+        if (statusChanged(st, lastRenderedStatus_) ||
+            usbMounted != lastUsbMounted_ ||
+            usbStreaming != lastUsbStreaming_ ||
+            spdifLocked != lastSpdifLocked_) {
             lastRenderedStatus_ = st;
+            lastUsbMounted_     = usbMounted;
+            lastUsbStreaming_   = usbStreaming;
+            lastSpdifLocked_    = spdifLocked;
             dirty_ = true;
         }
 
@@ -559,6 +590,90 @@ void UiManager::taskLoop() {
     }
 }
 
+void UiManager::setFftSourceIdx(uint8_t idx) {
+    if (idx > static_cast<uint8_t>(FftSource::Output)) return;
+    fftSourceIdx_ = idx;
+    const FftSource src = static_cast<FftSource>(idx);
+    if (audio_ != nullptr) {
+        audio_->setFftSource(src);
+    }
+    if (settings_ != nullptr) {
+        settings_->setFftSource(src);
+    }
+    for (uint8_t b = 0; b < FFT_LOG_BINS; ++b) {
+        fftDispDb_[b]   = FFT_FLOOR_DB;
+        fftPeakDb_[b]   = FFT_FLOOR_DB;
+        fftTargetDb_[b] = static_cast<int8_t>(FFT_FLOOR_DB);
+    }
+    dirty_ = true;
+}
+
+void UiManager::toggleEqFftOverlay() {
+    eqFftOverlay_ = !eqFftOverlay_;
+    if (settings_ != nullptr) {
+        settings_->setEqFftOverlay(eqFftOverlay_);
+    }
+    dirty_ = true;
+}
+
+void UiManager::updateFftDisplay(uint32_t nowMs) {
+    if (audio_ == nullptr) return;
+
+    const uint32_t dtMs = elapsedSince(nowMs, lastFftUpdateMs_);
+    lastFftUpdateMs_    = nowMs;
+    const float dtSec   = fminf(0.25f, static_cast<float>(dtMs) / 1000.0f);
+
+    FftSnapshot snap{};
+    audio_->readFftSnapshot(snap);
+    if (snap.frameSeq != lastFftFrameSeq_) {
+        lastFftFrameSeq_ = snap.frameSeq;
+        for (uint8_t b = 0; b < FFT_LOG_BINS; ++b) {
+            int8_t v = snap.binsDb[b];
+            if (v < static_cast<int8_t>(FFT_FLOOR_DB)) v = static_cast<int8_t>(FFT_FLOOR_DB);
+            if (v > 0) v = 0;
+            fftTargetDb_[b] = v;
+        }
+    }
+
+    const float barFall  = 240.0f * dtSec;
+    const float peakFall = 24.0f * dtSec;
+    bool changed = false;
+
+    for (uint8_t b = 0; b < FFT_LOG_BINS; ++b) {
+        const float prevDisp = fftDispDb_[b];
+        const float prevPeak = fftPeakDb_[b];
+        const float tgt      = static_cast<float>(fftTargetDb_[b]);
+
+        float nextDisp = prevDisp;
+        if (tgt > prevDisp) {
+            nextDisp = prevDisp + (tgt - prevDisp) * 0.55f;
+            if (tgt - nextDisp < 0.25f) nextDisp = tgt;
+        } else if (prevDisp > tgt) {
+            nextDisp = fmaxf(tgt, prevDisp - barFall);
+        }
+        if (nextDisp < FFT_FLOOR_DB) nextDisp = FFT_FLOOR_DB;
+
+        float nextPeak = prevPeak;
+        if (nextDisp >= prevPeak) {
+            nextPeak = nextDisp;
+        } else {
+            nextPeak = fmaxf(nextDisp, prevPeak - peakFall);
+        }
+        if (nextPeak < FFT_FLOOR_DB) nextPeak = FFT_FLOOR_DB;
+
+        fftDispDb_[b] = nextDisp;
+        fftPeakDb_[b] = nextPeak;
+
+        if (fabsf(nextDisp - prevDisp) >= 0.35f || fabsf(nextPeak - prevPeak) >= 0.35f) {
+            changed = true;
+        }
+    }
+
+    if (changed) {
+        fftDirty_ = true;
+    }
+}
+
 void UiManager::updateAudioMeters(uint32_t nowMs) {
     const AudioPassthroughStats stats = audio_->readAndResetStats();
     const uint32_t dtMs = elapsedSince(nowMs, lastMeterUpdateMs_);
@@ -604,8 +719,8 @@ void UiManager::updateAudioMeters(uint32_t nowMs) {
 
     hw_->setAudioDetected(detectedMask != 0u, detectedMask);
 
-    const float rawOutL = abs32ToDb(stats.outPeakLeftAbs);
-    const float rawOutR = abs32ToDb(stats.outPeakRightAbs);
+    const float rawOutL = abs32ToDb(stats.outPeakLeftAbs, OUTPUT_METER_OFFSET_DB);
+    const float rawOutR = abs32ToDb(stats.outPeakRightAbs, OUTPUT_METER_OFFSET_DB);
 
     liveLeftDb_  = (rawOutL > liveLeftDb_)  ? rawOutL : fmaxf(kMeterFloorDb, liveLeftDb_  - decayDb);
     liveRightDb_ = (rawOutR > liveRightDb_) ? rawOutR : fmaxf(kMeterFloorDb, liveRightDb_ - decayDb);
@@ -788,12 +903,19 @@ void UiManager::handleEncoder(int32_t delta, bool pressed) {
                 if (v > VOLUME_MAX_DB) v = VOLUME_MAX_DB;
                 inputVolDb_[ch] = v;
                 inputMuted_[ch] = (v <= VOLUME_MIN_DB);
-                audio_->setInputMuted(ch, inputMuted_[ch]);
+                audio_->setInputMix(ch, inputVolDb_[ch], inputPan_[ch], inputMuted_[ch]);
+                if (settings_ != nullptr) {
+                    settings_->setInputMix(ch, inputVolDb_[ch], inputPan_[ch], inputMuted_[ch]);
+                }
             } else if (inputEditTarget_ == InputEditTarget::Pan) {
                 int32_t p = static_cast<int32_t>(inputPan_[ch]) + delta * 5;
                 if (p < -100) p = -100;
                 if (p > 100)  p = 100;
                 inputPan_[ch] = static_cast<int8_t>(p);
+                audio_->setInputMix(ch, inputVolDb_[ch], inputPan_[ch], inputMuted_[ch]);
+                if (settings_ != nullptr) {
+                    settings_->setInputMix(ch, inputVolDb_[ch], inputPan_[ch], inputMuted_[ch]);
+                }
             }
             dirty_ = true;
         }
@@ -852,7 +974,10 @@ void UiManager::handleEncoder(int32_t delta, bool pressed) {
                 case 1: inputEditTarget_ = InputEditTarget::Pan;    break;
                 case 2:
                     inputMuted_[ch] = !inputMuted_[ch];
-                    audio_->setInputMuted(ch, inputMuted_[ch]);
+                    audio_->setInputMix(ch, inputVolDb_[ch], inputPan_[ch], inputMuted_[ch]);
+                    if (settings_ != nullptr) {
+                        settings_->setInputMix(ch, inputVolDb_[ch], inputPan_[ch], inputMuted_[ch]);
+                    }
                     break;
                 default:
                     inputBoxActive_ = -1;
@@ -965,8 +1090,7 @@ void UiManager::handleEncoder(int32_t delta, bool pressed) {
             if (focusIdx_ == 0) {
                 goToScreen(Screen::Home);
             } else if (focusIdx_ == 1) {
-                eqFftOverlay_ = !eqFftOverlay_;
-                dirty_ = true;
+                toggleEqFftOverlay();
             } else if (focusIdx_ == 2) {
                 eqBypassed_ = !eqBypassed_;
                 dirty_ = true;
@@ -983,8 +1107,7 @@ void UiManager::handleEncoder(int32_t delta, bool pressed) {
             if (focusIdx_ == 0) {
                 goToScreen(Screen::Home);
             } else {
-                fftSourceIdx_ = static_cast<uint8_t>(focusIdx_ - 1);
-                dirty_ = true;
+                setFftSourceIdx(static_cast<uint8_t>(focusIdx_ - 1));
             }
             break;
 
@@ -1103,7 +1226,10 @@ void UiManager::handleTap(int16_t x, int16_t y, bool isDrag) {
                     if (norm > 1.0f) norm = 1.0f;
                     inputVolDb_[i] = roundf((VOLUME_MIN_DB + norm * (VOLUME_MAX_DB - VOLUME_MIN_DB)) * 2.0f) * 0.5f;
                     inputMuted_[i] = (inputVolDb_[i] <= VOLUME_MIN_DB);
-                    audio_->setInputMuted(i, inputMuted_[i]);
+                    audio_->setInputMix(i, inputVolDb_[i], inputPan_[i], inputMuted_[i]);
+                    if (settings_ != nullptr) {
+                        settings_->setInputMix(i, inputVolDb_[i], inputPan_[i], inputMuted_[i]);
+                    }
                     focusIdx_        = static_cast<int8_t>(i + 1);
                     inputBoxActive_  = static_cast<int8_t>(i);
                     inputSubFocus_   = 0;
@@ -1120,6 +1246,10 @@ void UiManager::handleTap(int16_t x, int16_t y, bool isDrag) {
                     int32_t pan = static_cast<int32_t>(roundf((norm * 2.0f - 1.0f) * 100.0f));
                     if (pan > -8 && pan < 8) pan = 0;  // Soft center detent
                     inputPan_[i]     = static_cast<int8_t>(pan);
+                    audio_->setInputMix(i, inputVolDb_[i], inputPan_[i], inputMuted_[i]);
+                    if (settings_ != nullptr) {
+                        settings_->setInputMix(i, inputVolDb_[i], inputPan_[i], inputMuted_[i]);
+                    }
                     focusIdx_        = static_cast<int8_t>(i + 1);
                     inputBoxActive_  = static_cast<int8_t>(i);
                     inputSubFocus_   = 1;
@@ -1144,7 +1274,10 @@ void UiManager::handleTap(int16_t x, int16_t y, bool isDrag) {
                     const Rect muteHit{static_cast<int16_t>(sx + 2), 200, 68, 32};
                     if (muteHit.contains(x, y)) {
                         inputMuted_[i]   = !inputMuted_[i];
-                        audio_->setInputMuted(i, inputMuted_[i]);
+                        audio_->setInputMix(i, inputVolDb_[i], inputPan_[i], inputMuted_[i]);
+                        if (settings_ != nullptr) {
+                            settings_->setInputMix(i, inputVolDb_[i], inputPan_[i], inputMuted_[i]);
+                        }
                         focusIdx_        = static_cast<int8_t>(i + 1);
                         inputBoxActive_  = static_cast<int8_t>(i);
                         inputSubFocus_   = 2;
@@ -1162,10 +1295,9 @@ void UiManager::handleTap(int16_t x, int16_t y, bool isDrag) {
             eqEditTarget_ = EqEditTarget::None;
 
             if (kEqFftOverlayRect.contains(x, y)) {
-                eqFftOverlay_ = !eqFftOverlay_;
                 eqInBandBox_  = false;
                 focusIdx_     = 1;
-                dirty_ = true;
+                toggleEqFftOverlay();
                 return;
             }
             if (kEqBypassRect.contains(x, y)) {
@@ -1232,9 +1364,8 @@ void UiManager::handleTap(int16_t x, int16_t y, bool isDrag) {
             for (uint8_t i = 0; i < 5; ++i) {
                 const Rect pill{static_cast<int16_t>(6 + i * 61), 41, 61, 28};
                 if (pill.contains(x, y)) {
-                    fftSourceIdx_ = i;
-                    focusIdx_     = static_cast<int8_t>(1 + i);
-                    dirty_        = true;
+                    focusIdx_ = static_cast<int8_t>(1 + i);
+                    setFftSourceIdx(i);
                     return;
                 }
             }
@@ -1743,6 +1874,134 @@ void UiManager::drawSparklineGraph(int16_t x, int16_t y, int16_t w, int16_t h,
     }
 }
 
+void UiManager::drawFftBars(int16_t gx, int16_t gy, int16_t gw, int16_t gh,
+                            uint16_t barCol, uint16_t peakCol, bool drawPeak, float heightScale) {
+    const float bw = static_cast<float>(gw) / static_cast<float>(FFT_LOG_BINS);
+    const int16_t barW = static_cast<int16_t>(fmaxf(2.0f, bw - 1.0f));
+
+    for (uint8_t b = 0; b < FFT_LOG_BINS; ++b) {
+        const int16_t bx = static_cast<int16_t>(gx + static_cast<int16_t>(b * bw));
+        const int16_t bh = static_cast<int16_t>(lroundf(fftDbToNorm01(fftDispDb_[b]) * static_cast<float>(gh) * heightScale));
+        if (bh > 0) {
+            const int16_t by = static_cast<int16_t>(gy + gh - bh);
+            g_sprite.fillRect(bx, by, barW, bh, barCol);
+        }
+        if (drawPeak) {
+            const int16_t ph = static_cast<int16_t>(lroundf(fftDbToNorm01(fftPeakDb_[b]) * static_cast<float>(gh) * heightScale));
+            if (ph > 0) {
+                int16_t py = static_cast<int16_t>(gy + gh - ph - 1);
+                if (py < gy) py = gy;
+                g_sprite.fillRect(bx, py, barW, 2, peakCol);
+            }
+        }
+    }
+}
+
+void UiManager::drawHomeFftPlot() {
+    constexpr int16_t kGx = 62;
+    constexpr int16_t kGy = 119;
+    constexpr int16_t kGw = 166;
+    constexpr int16_t kGh = 97;
+    constexpr float kHomeGridHz[5] = {100.0f, 300.0f, 1000.0f, 3000.0f, 10000.0f};
+
+    g_sprite.fillRect(kGx, kGy, kGw, kGh, COL_CARD);
+
+    for (int r = 1; r <= 3; ++r) {
+        g_sprite.drawFastHLine(kGx, static_cast<int16_t>(kGy + (kGh * r) / 4), kGw, COL_TRACK);
+    }
+    for (int c = 0; c < 5; ++c) {
+        const float norm = log10f(kHomeGridHz[c] / 20.0f) / 3.0f;
+        const int16_t gxLine = static_cast<int16_t>(kGx + lroundf(norm * static_cast<float>(kGw)));
+        g_sprite.drawFastVLine(gxLine, kGy, kGh, COL_TRACK);
+    }
+    g_sprite.drawFastHLine(kGx, kGy + kGh - 1, kGw, COL_CYAN_DIM);
+
+    drawFftBars(kGx, kGy, kGw, kGh, COL_CYAN_BAR, COL_EMERALD, true, 1.0f);
+
+    if (homeEqOverlay_) {
+        drawEqCurvePlot(kGx, kGy, kGw, kGh, false, true);
+    }
+}
+
+void UiManager::drawSpectrumFftPlot() {
+    constexpr int16_t kGx = 14;
+    constexpr int16_t kGy = 76;
+    constexpr int16_t kGw = 292;
+    constexpr int16_t kGh = 140;
+    constexpr float kTickHz[10] = {
+        20.0f, 50.0f, 100.0f, 200.0f, 500.0f, 1000.0f, 2000.0f, 5000.0f, 10000.0f, 20000.0f
+    };
+
+    g_sprite.fillRect(kGx, kGy, kGw, kGh, COL_CARD);
+
+    for (int row = 1; row <= 4; ++row) {
+        g_sprite.drawFastHLine(kGx, static_cast<int16_t>(kGy + (kGh * row) / 5), kGw, COL_TRACK);
+    }
+    for (int i = 1; i <= 8; ++i) {
+        const float norm = log10f(kTickHz[i] / 20.0f) / 3.0f;
+        const int16_t gxLine = static_cast<int16_t>(kGx + lroundf(norm * static_cast<float>(kGw)));
+        g_sprite.drawFastVLine(gxLine, kGy, kGh, COL_TRACK);
+    }
+    g_sprite.drawFastHLine(kGx, kGy + kGh - 1, kGw, COL_CYAN_DIM);
+
+    drawFftBars(kGx, kGy, kGw, kGh, COL_CYAN_BAR, COL_TEXT, true, 1.0f);
+}
+
+void UiManager::drawEqualizerPlotBox() {
+    constexpr int16_t kGx = 14;
+    constexpr int16_t kGy = 48;
+    constexpr int16_t kGw = 292;
+    constexpr int16_t kGh = 82;
+
+    const bool fftFocused    = !eqInBandBox_ && (focusIdx_ == 1);
+    const bool bypassFocused = !eqInBandBox_ && (focusIdx_ == 2);
+
+    g_sprite.fillRect(10, 44, 300, 92, COL_CARD);
+
+    for (int r = 1; r <= 3; ++r) {
+        g_sprite.drawFastHLine(kGx, static_cast<int16_t>(kGy + (kGh * r) / 4), kGw, COL_TRACK);
+    }
+    for (int c = 1; c <= 4; ++c) {
+        g_sprite.drawFastVLine(static_cast<int16_t>(kGx + (kGw * c) / 5), kGy, kGh, COL_TRACK);
+    }
+
+    if (eqFftOverlay_) {
+        drawFftBars(kGx, kGy, kGw, kGh, COL_CYAN_DIM, COL_CYAN_DIM, false, 0.88f);
+    }
+
+    drawEqCurvePlot(kGx, kGy, kGw, kGh, true, true);
+
+    g_sprite.setTextDatum(TL_DATUM);
+    g_sprite.setTextColor(COL_MUTED, COL_CARD);
+    g_sprite.drawString("+18 dB", 16, 49, 1);
+    g_sprite.drawString("-18 dB", 16, 126, 1);
+
+    // FFT ON/OFF & EQ ON/OFF buttons inside top-right of EQ preview box
+    drawStatusPill(200, 45, 52, 15,
+                   eqFftOverlay_ ? "FFT ON" : "FFT OFF",
+                   COL_BG,
+                   eqFftOverlay_ ? COL_BLUE : COL_TEXT,
+                   fftFocused ? COL_EMERALD : COL_BORDER);
+    if (fftFocused) {
+        g_sprite.drawRoundRect(201, 46, 50, 13, 2, COL_EMERALD);
+    }
+
+    drawStatusPill(256, 45, 52, 15,
+                   eqBypassed_ ? "EQ OFF" : "EQ ON",
+                   COL_BG,
+                   eqBypassed_ ? COL_TEXT : COL_ORANGE,
+                   bypassFocused ? COL_EMERALD : COL_BORDER);
+    if (bypassFocused) {
+        g_sprite.drawRoundRect(257, 46, 50, 13, 2, COL_EMERALD);
+    }
+
+    char preBuf[28];
+    snprintf(preBuf, sizeof(preBuf), "PRE-GAIN: -%.1f dB", maxEqPreviewBoostDb());
+    g_sprite.setTextDatum(TR_DATUM);
+    g_sprite.setTextColor(maxEqPreviewBoostDb() > 0.1f ? COL_AMBER : COL_MUTED, COL_CARD);
+    g_sprite.drawString(preBuf, 306, 126, 1);
+}
+
 void UiManager::drawHomeScreen() {
     // 1. Full-width Top Header Strip (y=0..18 — identical to subpage Row 1)
     g_sprite.fillRect(0, 0, LCD_WIDTH, 19, COL_HEADER);
@@ -1788,7 +2047,7 @@ void UiManager::drawHomeScreen() {
     const BoardStatus st = hw_->status();
     for (uint8_t i = 0; i < kInputCount; ++i) {
         const int16_t gx = static_cast<int16_t>(65 + i * 42);
-        const bool active = !inputMuted_[i] && (i == 0 || (i == 1 && st.analogJack));
+        const bool active = !inputMuted_[i] && isInputSourceLive(i, st);
         const float lvlL  = active ? liveInLeftDb_[i]  : kMeterFloorDb;
         const float lvlR  = active ? liveInRightDb_[i] : kMeterFloorDb;
         const float pkL   = active ? peakInLeftDb_[i]  : kMeterFloorDb;
@@ -1809,34 +2068,13 @@ void UiManager::drawHomeScreen() {
         g_sprite.drawRoundRect(57, 101, 176, 132, 5, COL_EMERALD);
     }
 
+    char specTitle[20];
+    snprintf(specTitle, sizeof(specTitle), "SPECTRUM %s", kFftSourceLabels[fftSourceIdx_]);
     g_sprite.setTextDatum(TL_DATUM);
     g_sprite.setTextColor(plotFocused ? COL_EMERALD : COL_MUTED, COL_CARD);
-    g_sprite.drawString("SPECTRUM OUT", 63, 106, 1);
+    g_sprite.drawString(specTitle, 63, 106, 1);
 
-    constexpr int16_t kGx = 62;
-    constexpr int16_t kGy = 119;
-    constexpr int16_t kGw = 166;
-    constexpr int16_t kGh = 97;
-    constexpr float kHomeGridHz[5] = {100.0f, 300.0f, 1000.0f, 3000.0f, 10000.0f};
-
-    for (int r = 1; r <= 3; ++r) {
-        g_sprite.drawFastHLine(kGx, static_cast<int16_t>(kGy + (kGh * r) / 4), kGw, COL_TRACK);
-    }
-    for (int c = 0; c < 5; ++c) {
-        const float norm = log10f(kHomeGridHz[c] / 20.0f) / 3.0f;
-        const int16_t gxLine = static_cast<int16_t>(kGx + lroundf(norm * static_cast<float>(kGw)));
-        g_sprite.drawFastVLine(gxLine, kGy, kGh, COL_TRACK);
-    }
-    g_sprite.drawFastHLine(kGx, kGy + kGh - 2, kGw, COL_CYAN_DIM);
-
-    if (homeEqOverlay_) {
-        drawEqCurvePlot(kGx, kGy, kGw, kGh, false, true);
-    } else {
-        g_sprite.setTextDatum(MC_DATUM);
-        g_sprite.setTextColor(COL_MUTED, COL_CARD);
-        g_sprite.drawString("64-Bin FFT", kGx + kGw / 2, kGy + kGh / 2 - 6, 2);
-        g_sprite.drawString("DSP Task Pending", kGx + kGw / 2, kGy + kGh / 2 + 12, 1);
-    }
+    drawHomeFftPlot();
 
     // Log-spaced frequency axis: 20, 100, 300, 1k, 3k, 10k, 20k (nudged slightly near 10k/20k for clean spacing)
     g_sprite.setTextColor(COL_MUTED, COL_CARD);
@@ -1940,8 +2178,23 @@ void UiManager::drawInputsScreen() {
                            st.analogJack ? COL_CARD_HI : COL_TRACK,
                            st.analogJack ? COL_EMERALD : COL_MUTED,
                            COL_BORDER);
+        } else if (i == 2) {
+            const bool usbStream = audio_->isUsbStreaming();
+            const bool usbMnt    = audio_->isUsbMounted();
+            const char* usbLbl   = usbStream ? "STREAM" : (usbMnt ? "READY" : "NO USB");
+            const bool  usbUp    = usbStream || usbMnt;
+            drawStatusPill(x + 10, 61, 52, 11,
+                           usbLbl,
+                           usbUp ? COL_CARD_HI : COL_TRACK,
+                           usbUp ? COL_EMERALD : COL_MUTED,
+                           COL_BORDER);
         } else {
-            drawStatusPill(x + 10, 61, 52, 11, "PEND", COL_TRACK, COL_MUTED, COL_BORDER);
+            const bool spdLock = audio_->isSpdifLocked();
+            drawStatusPill(x + 10, 61, 52, 11,
+                           spdLock ? "LOCKED" : "UNLOCK",
+                           spdLock ? COL_CARD_HI : COL_TRACK,
+                           spdLock ? COL_EMERALD : COL_MUTED,
+                           COL_BORDER);
         }
 
         // Vertical Volume Fader + Vertical L/R VU Meters
@@ -1950,7 +2203,7 @@ void UiManager::drawInputsScreen() {
                           muted ? COL_RED : COL_EMERALD,
                           volFocus, volEdit);
 
-        const bool liveCh = !muted && (i == 0 || (i == 1 && st.analogJack));
+        const bool liveCh = !muted && isInputSourceLive(i, st);
         const float lvlL  = liveCh ? liveInLeftDb_[i]  : kMeterFloorDb;
         const float lvlR  = liveCh ? liveInRightDb_[i] : kMeterFloorDb;
         const float pkL   = liveCh ? peakInLeftDb_[i]  : kMeterFloorDb;
@@ -1985,43 +2238,10 @@ void UiManager::drawInputsScreen() {
 void UiManager::drawEqualizerScreen() {
     drawSubHeader("Parametric EQ", !eqInBandBox_ && focusIdx_ == 0, true);
 
-    const bool fftFocused    = !eqInBandBox_ && (focusIdx_ == 1);
-    const bool bypassFocused = !eqInBandBox_ && (focusIdx_ == 2);
-
-    // Frequency response plot area
+    // Frequency response plot area (with live FFT overlay when enabled)
     g_sprite.fillRoundRect(8, 42, 304, 96, 6, COL_CARD);
     g_sprite.drawRoundRect(8, 42, 304, 96, 6, COL_BORDER);
-    drawEqCurvePlot(14, 48, 292, 82, true, false);
-
-    g_sprite.setTextDatum(TL_DATUM);
-    g_sprite.setTextColor(COL_MUTED, COL_CARD);
-    g_sprite.drawString("+18 dB", 16, 49, 1);
-    g_sprite.drawString("-18 dB", 16, 126, 1);
-
-    // FFT ON/OFF & EQ ON/OFF buttons inside top-right of EQ preview box
-    drawStatusPill(200, 45, 52, 15,
-                   eqFftOverlay_ ? "FFT ON" : "FFT OFF",
-                   COL_BG,
-                   eqFftOverlay_ ? COL_BLUE : COL_TEXT,
-                   fftFocused ? COL_EMERALD : COL_BORDER);
-    if (fftFocused) {
-        g_sprite.drawRoundRect(201, 46, 50, 13, 2, COL_EMERALD);
-    }
-
-    drawStatusPill(256, 45, 52, 15,
-                   eqBypassed_ ? "EQ OFF" : "EQ ON",
-                   COL_BG,
-                   eqBypassed_ ? COL_TEXT : COL_ORANGE,
-                   bypassFocused ? COL_EMERALD : COL_BORDER);
-    if (bypassFocused) {
-        g_sprite.drawRoundRect(257, 46, 50, 13, 2, COL_EMERALD);
-    }
-
-    char preBuf[28];
-    snprintf(preBuf, sizeof(preBuf), "PRE-GAIN: -%.1f dB", maxEqPreviewBoostDb());
-    g_sprite.setTextDatum(TR_DATUM);
-    g_sprite.setTextColor(maxEqPreviewBoostDb() > 0.1f ? COL_AMBER : COL_MUTED, COL_CARD);
-    g_sprite.drawString(preBuf, 306, 126, 1);
+    drawEqualizerPlotBox();
 
     // 10-band strip: selected band stays solid emerald; no lingering outline when cursor is elsewhere
     const bool bandExitOutline = eqInBandBox_ && (eqSubFocus_ == 4);
@@ -2152,9 +2372,7 @@ void UiManager::drawSpectrumScreen() {
     g_sprite.drawRoundRect(8, 70, 304, 164, 6, COL_BORDER);
 
     constexpr int16_t kGx = 14;
-    constexpr int16_t kGy = 76;
     constexpr int16_t kGw = 292;
-    constexpr int16_t kGh = 140;
     constexpr float kTickHz[10] = {
         20.0f, 50.0f, 100.0f, 200.0f, 500.0f, 1000.0f, 2000.0f, 5000.0f, 10000.0f, 20000.0f
     };
@@ -2162,20 +2380,7 @@ void UiManager::drawSpectrumScreen() {
         "20", "50", "100", "200", "500", "1k", "2k", "5k", "10k", "20k"
     };
 
-    for (int row = 1; row <= 4; ++row) {
-        g_sprite.drawFastHLine(kGx, static_cast<int16_t>(kGy + (kGh * row) / 5), kGw, COL_TRACK);
-    }
-    for (int i = 1; i <= 8; ++i) {
-        const float norm = log10f(kTickHz[i] / 20.0f) / 3.0f;
-        const int16_t gxLine = static_cast<int16_t>(kGx + lroundf(norm * static_cast<float>(kGw)));
-        g_sprite.drawFastVLine(gxLine, kGy, kGh, COL_TRACK);
-    }
-
-    g_sprite.setTextDatum(MC_DATUM);
-    g_sprite.setTextColor(COL_TEXT, COL_CARD);
-    g_sprite.drawString("AudioRealFFT (2048-pt @ 48 kHz)", 160, 138, 2);
-    g_sprite.setTextColor(COL_MUTED, COL_CARD);
-    g_sprite.drawString("64 Log Frequency Bins - Task Pending", 160, 158, 1);
+    drawSpectrumFftPlot();
 
     for (int i = 0; i < 10; ++i) {
         const float norm = log10f(kTickHz[i] / 20.0f) / 3.0f;
@@ -2206,7 +2411,13 @@ void UiManager::drawMetersScreen() {
     // 4 Input pairs (x = 29..246) + clear 14 px separation & divider + OUT pair (x = 260..314)
     const BoardStatus st = hw_->status();
     const char* labels[5] = {"BT", "ANA", "USB", "SPD", "OUT"};
-    const bool  live[5]   = {true, st.analogJack, false, false, true};
+    const bool  live[5]   = {
+        isInputSourceLive(0, st),
+        isInputSourceLive(1, st),
+        isInputSourceLive(2, st),
+        isInputSourceLive(3, st),
+        true
+    };
 
     g_sprite.drawFastVLine(253, 46, 184, COL_BORDER);
 
@@ -2249,8 +2460,9 @@ void UiManager::drawMetersScreen() {
             g_sprite.setTextColor(pk > -6.0f ? COL_RED : COL_TEXT, COL_CARD);
             g_sprite.drawString(pkBuf, x + w / 2, 221, 1);
         } else {
+            const char* offLbl = (i == 1) ? "OPEN" : ((i == 2) ? "NO USB" : "UNLOCK");
             g_sprite.setTextColor(COL_MUTED, COL_CARD);
-            g_sprite.drawString(i == 1 ? "OPEN" : "PEND", x + w / 2, 221, 1);
+            g_sprite.drawString(offLbl, x + w / 2, 221, 1);
         }
     }
 }
@@ -2261,7 +2473,7 @@ void UiManager::drawSystemScreen() {
     const BoardStatus st = hw_->status();
     const uint32_t nowMs = millis();
 
-    // 1. Side-by-Side 60 s Rolling CPU (CPU0 / CPU1) & RAM (INT SRAM / EXT PSRAM) Graphs (y=42..114)
+    // 1. Side-by-Side 60 s Rolling CPU (CPU0 / CPU1) & RAM (SRAM / PSRAM) Graphs (y=42..114)
     g_sprite.fillRoundRect(8, 42, 149, 72, 6, COL_CARD);
     g_sprite.drawRoundRect(8, 42, 149, 72, 6, COL_BORDER);
 
@@ -2283,14 +2495,14 @@ void UiManager::drawSystemScreen() {
     g_sprite.drawRoundRect(163, 42, 149, 72, 6, COL_BORDER);
 
     char srBuf[16], psBuf[16];
-    snprintf(srBuf, sizeof(srBuf), "INT SRAM:%u%%", static_cast<unsigned>(sramUsedPct_));
-    snprintf(psBuf, sizeof(psBuf), "EXT PSRAM:%u%%", static_cast<unsigned>(psramUsedPct_));
+    snprintf(srBuf, sizeof(srBuf), "SRAM:%u%%", static_cast<unsigned>(sramUsedPct_));
+    snprintf(psBuf, sizeof(psBuf), "PSRAM:%u%%", static_cast<unsigned>(psramUsedPct_));
     g_sprite.setTextDatum(TL_DATUM);
     g_sprite.setTextColor(COL_AMBER, COL_CARD);
-    g_sprite.drawString(srBuf, 166, 46, 1);
+    g_sprite.drawString(srBuf, 169, 46, 1);
     g_sprite.setTextDatum(TR_DATUM);
     g_sprite.setTextColor(COL_CYAN, COL_CARD);
-    g_sprite.drawString(psBuf, 309, 46, 1);
+    g_sprite.drawString(psBuf, 306, 46, 1);
 
     drawSparklineGraph(169, 57, 137, 52,
                        sramHist_, COL_AMBER, COL_AMBER_DIM,
@@ -2411,10 +2623,20 @@ void UiManager::drawSystemScreen() {
     g_sprite.drawString(upBuf, 237, 223, 1);
 }
 
+bool UiManager::isInputSourceLive(uint8_t idx, const BoardStatus& st) const {
+    switch (idx) {
+        case 0: return true;
+        case 1: return st.analogJack;
+        case 2: return audio_ != nullptr && (audio_->isUsbMounted() || audio_->isUsbStreaming());
+        case 3: return audio_ != nullptr && audio_->isSpdifLocked();
+        default: return false;
+    }
+}
+
 void UiManager::snapshotDrawnMeters() {
     const BoardStatus st = hw_->status();
     for (uint8_t i = 0; i < kInputCount; ++i) {
-        const bool active = !inputMuted_[i] && (i == 0 || (i == 1 && st.analogJack));
+        const bool active = !inputMuted_[i] && isInputSourceLive(i, st);
         drawnInLeftDb_[i]  = active ? liveInLeftDb_[i]  : kMeterFloorDb;
         drawnInRightDb_[i] = active ? liveInRightDb_[i] : kMeterFloorDb;
         drawnInPkL_[i]     = active ? peakInLeftDb_[i]  : kMeterFloorDb;
@@ -2431,7 +2653,7 @@ void UiManager::renderHomeLiveRegions() {
 
     // 1. 4 Input mini VU meter pairs (only push pairs whose level/peak changed)
     for (uint8_t i = 0; i < kInputCount; ++i) {
-        const bool active = !inputMuted_[i] && (i == 0 || (i == 1 && st.analogJack));
+        const bool active = !inputMuted_[i] && isInputSourceLive(i, st);
         const float lvlL  = active ? liveInLeftDb_[i]  : kMeterFloorDb;
         const float lvlR  = active ? liveInRightDb_[i] : kMeterFloorDb;
         const float pkL   = active ? peakInLeftDb_[i]  : kMeterFloorDb;
@@ -2462,9 +2684,11 @@ void UiManager::renderHomeLiveRegions() {
         drawnOutPkR_     = peakRightDb_;
     }
 
-    // 3. Mini FFT plot region (ready for live 64-bin FFT updates without full-screen push)
-    if (fftDirty_) {
-        fftDirty_ = false;
+    // 3. Mini FFT plot region (throttled to ~15 Hz to keep 10 MHz SPI load low on Core 0)
+    if (fftDirty_ && elapsedSince(millis(), lastFftPushMs_) >= kFftPushIntervalMs) {
+        fftDirty_      = false;
+        lastFftPushMs_ = millis();
+        drawHomeFftPlot();
         pushSpriteRegion(62, 119, 166, 97);
     }
 }
@@ -2473,7 +2697,7 @@ void UiManager::renderInputsLiveRegions() {
     const BoardStatus st = hw_->status();
 
     for (uint8_t i = 0; i < kInputCount; ++i) {
-        const bool active = !inputMuted_[i] && (i == 0 || (i == 1 && st.analogJack));
+        const bool active = !inputMuted_[i] && isInputSourceLive(i, st);
         const float lvlL  = active ? liveInLeftDb_[i]  : kMeterFloorDb;
         const float lvlR  = active ? liveInRightDb_[i] : kMeterFloorDb;
         const float pkL   = active ? peakInLeftDb_[i]  : kMeterFloorDb;
@@ -2497,7 +2721,13 @@ void UiManager::renderMetersLiveRegions() {
     const BoardStatus st = hw_->status();
     constexpr int16_t kMeterY = 58;
     constexpr int16_t kMeterH = 136;
-    const bool live[5] = {true, st.analogJack, false, false, true};
+    const bool live[5] = {
+        isInputSourceLive(0, st),
+        isInputSourceLive(1, st),
+        isInputSourceLive(2, st),
+        isInputSourceLive(3, st),
+        true
+    };
 
     for (uint8_t i = 0; i < 5; ++i) {
         if (!live[i]) continue;
@@ -2576,14 +2806,14 @@ void UiManager::renderSystemLiveRegions() {
     // 2. RAM sparkline header + graph
     g_sprite.fillRect(165, 45, 145, 12, COL_CARD);
     char srBuf[16], psBuf[16];
-    snprintf(srBuf, sizeof(srBuf), "INT SRAM:%u%%", static_cast<unsigned>(sramUsedPct_));
-    snprintf(psBuf, sizeof(psBuf), "EXT PSRAM:%u%%", static_cast<unsigned>(psramUsedPct_));
+    snprintf(srBuf, sizeof(srBuf), "SRAM:%u%%", static_cast<unsigned>(sramUsedPct_));
+    snprintf(psBuf, sizeof(psBuf), "PSRAM:%u%%", static_cast<unsigned>(psramUsedPct_));
     g_sprite.setTextDatum(TL_DATUM);
     g_sprite.setTextColor(COL_AMBER, COL_CARD);
-    g_sprite.drawString(srBuf, 166, 46, 1);
+    g_sprite.drawString(srBuf, 169, 46, 1);
     g_sprite.setTextDatum(TR_DATUM);
     g_sprite.setTextColor(COL_CYAN, COL_CARD);
-    g_sprite.drawString(psBuf, 309, 46, 1);
+    g_sprite.drawString(psBuf, 306, 46, 1);
     drawSparklineGraph(169, 57, 137, 52,
                        sramHist_, COL_AMBER, COL_AMBER_DIM,
                        psramHist_, COL_CYAN);
@@ -2612,15 +2842,19 @@ void UiManager::renderLiveRegions() {
         case Screen::Meters:    renderMetersLiveRegions(); break;
         case Screen::System:    renderSystemLiveRegions(); break;
         case Screen::Spectrum:
-            if (fftDirty_) {
-                fftDirty_ = false;
+            if (fftDirty_ && elapsedSince(millis(), lastFftPushMs_) >= kFftPushIntervalMs) {
+                fftDirty_      = false;
+                lastFftPushMs_ = millis();
+                drawSpectrumFftPlot();
                 pushSpriteRegion(14, 76, 292, 140);
             }
             break;
         case Screen::Equalizer:
-            if (fftDirty_ && eqFftOverlay_) {
-                fftDirty_ = false;
-                pushSpriteRegion(14, 48, 292, 82);
+            if (fftDirty_ && eqFftOverlay_ && elapsedSince(millis(), lastFftPushMs_) >= kFftPushIntervalMs) {
+                fftDirty_      = false;
+                lastFftPushMs_ = millis();
+                drawEqualizerPlotBox();
+                pushSpriteRegion(10, 44, 300, 92);
             }
             break;
     }

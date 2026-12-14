@@ -36,7 +36,7 @@ constexpr uint8_t STATUS_AMP_IN_RESET       = (1u << 7); // RESETn held LOW (boo
 // 0: BT L, 1: BT R, 2: Analog L, 3: Analog R, 4: USB L, 5: USB R,
 // 6: SPDIF L, 7: SPDIF R, 8: Output L, 9: Output R
 //
-// Shared binary WebSocket telemetry frame (HTTPD_WS_TYPE_BINARY, little-endian, 96 bytes).
+// Shared binary WebSocket telemetry frame (HTTPD_WS_TYPE_BINARY, little-endian, 64 bytes).
 // Keep browser JS DataView offsets strictly in sync with this struct.
 struct __attribute__((packed)) TelemetryPacket {
     uint8_t  magic;           // Offset  0: 0x50 ('P')
@@ -49,10 +49,10 @@ struct __attribute__((packed)) TelemetryPacket {
     uint32_t free_heap_bytes; // Offset  8: Free internal heap in bytes
     int8_t   meter_rms[10];   // Offset 12: Instantaneous level in dBFS (-120..0)
     int8_t   meter_peak[10];  // Offset 22: 1 s peak-hold level in dBFS (-120..0)
-    int8_t   fft_bins[64];    // Offset 32: 64 precomputed log-spaced FFT bins in dBFS (-120..0)
+    int8_t   fft_bins[32];    // Offset 32: 32 precomputed log-spaced FFT bins in dBFS (-100..0)
 };
 
 constexpr uint8_t TELEMETRY_MAGIC   = 0x50; // 'P'
 constexpr uint8_t TELEMETRY_VERSION = 1;
 
-static_assert(sizeof(TelemetryPacket) == 96, "TelemetryPacket must be 96 bytes");
+static_assert(sizeof(TelemetryPacket) == 64, "TelemetryPacket must be 64 bytes");

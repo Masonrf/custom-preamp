@@ -21,6 +21,8 @@ public:
     void setBacklightPercent(uint8_t percent);
     uint8_t backlightPercent() const { return backlightPct_; }
     bool    isDisplayAwake() const { return displayAwake_; }
+    uint8_t cpu0Percent() const { return cpu0Pct_; }
+    uint8_t cpu1Percent() const { return cpu1Pct_; }
 
 private:
     static constexpr uint8_t kInputCount = 4;   // BT, Analog, USB, SPDIF
@@ -77,6 +79,9 @@ private:
     void taskLoop();
 
     void updateAudioMeters(uint32_t nowMs);
+    void updateFftDisplay(uint32_t nowMs);
+    void setFftSourceIdx(uint8_t idx);
+    void toggleEqFftOverlay();
     void updateBacklightStandby(uint32_t nowMs, bool audioDetected);
     void applyBacklightPwm(float percent);
     void wakeDisplay(uint32_t nowMs, const char* source);
@@ -96,6 +101,7 @@ private:
     void renderMetersLiveRegions();
     void renderSystemLiveRegions();
     void snapshotDrawnMeters();
+    bool isInputSourceLive(uint8_t idx, const BoardStatus& st) const;
     void drawStatusPill(int16_t x, int16_t y, int16_t w, int16_t h,
                         const char* text, uint16_t bg, uint16_t fg, uint16_t border);
     void drawHwStatusBadges(int16_t rightX, int16_t y);
@@ -111,6 +117,11 @@ private:
                               float norm01, uint16_t fillCol, bool focused, bool editing);
     void drawEqCurvePlot(int16_t gx, int16_t gy, int16_t gw, int16_t gh,
                          bool showDots, bool overlayOnly);
+    void drawFftBars(int16_t gx, int16_t gy, int16_t gw, int16_t gh,
+                     uint16_t barCol, uint16_t peakCol, bool drawPeak, float heightScale);
+    void drawHomeFftPlot();
+    void drawSpectrumFftPlot();
+    void drawEqualizerPlotBox();
     void drawSparklineGraph(int16_t x, int16_t y, int16_t w, int16_t h,
                             const uint8_t* primary, uint16_t priCol, uint16_t priFill,
                             const uint8_t* secondary, uint16_t secCol);
@@ -142,6 +153,9 @@ private:
     uint32_t        lastBacklightTickMs_  = 0;
     bool            touchWakeSwallow_     = false;
     BoardStatus     lastRenderedStatus_{};
+    bool            lastUsbMounted_       = false;
+    bool            lastUsbStreaming_     = false;
+    bool            lastSpdifLocked_      = false;
 
     Screen          screen_               = Screen::Home;
     bool            homeVolSelected_      = false; // true only when user presses to select Master Volume
@@ -170,9 +184,9 @@ private:
     // Preview/UI state (wired to DSP/NVS in upcoming phases)
     float           masterVolDb_          = -20.0f;
     bool            masterMuted_          = false;
-    float           inputVolDb_[kInputCount] = {0.0f, -12.0f, -6.0f, -24.0f};
+    float           inputVolDb_[kInputCount] = {0.0f, 0.0f, 0.0f, 0.0f};
     int8_t          inputPan_[kInputCount]   = {0, 0, 0, 0};  // -100 (L) .. 0 (C) .. +100 (R)
-    bool            inputMuted_[kInputCount] = {false, false, false, true};
+    bool            inputMuted_[kInputCount] = {false, false, false, false};
     bool            eqBypassed_           = false;
     bool            eqFftOverlay_         = true;
     uint8_t         eqSelectedBand_       = 0;    // 0..9
@@ -217,6 +231,14 @@ private:
     float           drawnOutRightDb_             = -80.0f;
     float           drawnOutPkL_                 = -80.0f;
     float           drawnOutPkR_                 = -80.0f;
+
+    // Live 64-bin FFT display smoothing & peak caps (read directly from AudioEngine precomputed snapshot)
+    float           fftDispDb_[FFT_LOG_BINS]     = {};
+    float           fftPeakDb_[FFT_LOG_BINS]     = {};
+    int8_t          fftTargetDb_[FFT_LOG_BINS]   = {};
+    uint32_t        lastFftFrameSeq_             = 0;
+    uint32_t        lastFftUpdateMs_             = 0;
+    uint32_t        lastFftPushMs_               = 0;
 
     // Rolling 1 Hz CPU (Core 0 / Core 1) & RAM (Internal SRAM / PSRAM) telemetry history
     uint8_t         cpu0Hist_[kSysHistLen]  = {0};
