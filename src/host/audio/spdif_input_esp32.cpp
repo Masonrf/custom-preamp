@@ -2,6 +2,7 @@
 
 #include <Arduino.h>
 #include <esp_heap_caps.h>
+#include <freertos/idf_additions.h>
 
 #include <cmath>
 #include <cstring>
@@ -51,37 +52,47 @@ void SPDIFHistogram::collectPulse(uint32_t duration_ticks) {
 bool SPDIFHistogram::analyzePulseTiming(uint32_t rmt_resolution_hz) {
     if (timing_.total_samples == 0u || rmt_resolution_hz == 0u) return false;
 
-    uint32_t best_rate  = 0u;
-    uint32_t best_score = 0u;
+    uint32_t best_rate = 0u;
+    float    best_err  = 1e30f;
 
     for (size_t r = 0; r < kCandidateRateCount; ++r) {
         const uint32_t rate = kCandidateRates[r];
         const float t1 = static_cast<float>(rmt_resolution_hz) / (128.0f * static_cast<float>(rate));
 
-        auto sumBand = [&](float lo_factor, float hi_factor) -> uint32_t {
+        auto scoreBand = [&](float center_mult, float lo_factor, float hi_factor, float& err_accum) -> uint32_t {
             int lo = static_cast<int>(floorf(t1 * lo_factor));
             int hi = static_cast<int>(ceilf(t1 * hi_factor));
             if (lo < 2) lo = 2;
             if (hi >= HISTOGRAM_BINS) hi = HISTOGRAM_BINS - 1;
+            const float center = t1 * center_mult;
             uint32_t sum = 0u;
             for (int i = lo; i <= hi; ++i) {
-                sum += timing_.histogram[i];
+                const uint32_t cnt = timing_.histogram[i];
+                if (cnt > 0u) {
+                    const float d = static_cast<float>(i) - center;
+                    err_accum += static_cast<float>(cnt) * (d * d);
+                    sum += cnt;
+                }
             }
             return sum;
         };
 
-        const uint32_t c1 = sumBand(0.65f, 1.35f);
-        const uint32_t c2 = sumBand(1.65f, 2.35f);
-        const uint32_t c3 = sumBand(2.65f, 3.35f);
+        float sq_err = 0.0f;
+        const uint32_t c1 = scoreBand(1.0f, 0.65f, 1.35f, sq_err);
+        const uint32_t c2 = scoreBand(2.0f, 1.65f, 2.35f, sq_err);
+        const uint32_t c3 = scoreBand(3.0f, 2.65f, 3.35f, sq_err);
         const uint32_t matched = c1 + c2 + c3;
 
         if (c1 > (timing_.total_samples / 10u) &&
             c2 > (timing_.total_samples / 10u) &&
             c3 > (timing_.total_samples / 100u) &&
             matched >= (timing_.total_samples * 90u) / 100u) {
-            if (matched > best_score) {
-                best_score = matched;
-                best_rate  = rate;
+            // Normalize mean squared error by t1^2 so 44.1 vs 48 kHz and 88.2 vs 96 kHz
+            // are cleanly discriminated even when wide +/-35% bands overlap.
+            const float norm_err = sq_err / (static_cast<float>(matched) * t1 * t1);
+            if (norm_err < best_err) {
+                best_err  = norm_err;
+                best_rate = rate;
             }
         }
     }
@@ -150,16 +161,29 @@ bool SPDIFInputESP32::begin() {
     }
 
     running_.store(true, std::memory_order_release);
-    const BaseType_t ok = xTaskCreatePinnedToCore(
+    task_exited_.store(false, std::memory_order_release);
+    BaseType_t ok = xTaskCreatePinnedToCoreWithCaps(
         spdifDecoderTaskCallback,
         "spdif_decoder",
         config_.decoder_task_stack,
         this,
         config_.decoder_task_priority,
         &decoder_task_,
-        config_.core);
+        config_.core,
+        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (ok != pdPASS) {
+        ok = xTaskCreatePinnedToCore(
+            spdifDecoderTaskCallback,
+            "spdif_decoder",
+            config_.decoder_task_stack,
+            this,
+            config_.decoder_task_priority,
+            &decoder_task_,
+            config_.core);
+    }
     if (ok != pdPASS) {
         running_.store(false, std::memory_order_release);
+        task_exited_.store(true, std::memory_order_release);
         deinitHardware();
         Serial.println("[SPDIF] Decoder task creation FAILED");
         return false;
@@ -199,8 +223,16 @@ void SPDIFInputESP32::end() {
     }
     if (decoder_task_ != nullptr) {
         xTaskNotifyGive(decoder_task_);
-        vTaskDelay(pdMS_TO_TICKS(10));
-        vTaskDelete(decoder_task_);
+        // Wait for decoder task to self-exit cleanly (avoid FreeRTOS double-delete panic)
+        const uint32_t t0 = millis();
+        while (!task_exited_.load(std::memory_order_acquire) &&
+               static_cast<uint32_t>(millis() - t0) < 200u) {
+            vTaskDelay(pdMS_TO_TICKS(2));
+        }
+        if (!task_exited_.load(std::memory_order_acquire)) {
+            vTaskDelete(decoder_task_);
+            task_exited_.store(true, std::memory_order_release);
+        }
         decoder_task_ = nullptr;
     }
     deinitHardware();
@@ -248,8 +280,13 @@ bool SPDIFInputESP32::initHardware() {
                          MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL));
     sym_ring_ = static_cast<rmt_symbol_word_t*>(
         heap_caps_malloc(sym_ring_cap_ * sizeof(rmt_symbol_word_t), MALLOC_CAP_INTERNAL));
+    // pcm_ring_ is Core 0 task-to-task only (never accessed in ISR/DMA) -> place in Octal PSRAM
     pcm_ring_ = static_cast<uint8_t*>(
-        heap_caps_malloc(pcm_ring_cap_, MALLOC_CAP_INTERNAL));
+        heap_caps_malloc(pcm_ring_cap_, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    if (pcm_ring_ == nullptr) {
+        pcm_ring_ = static_cast<uint8_t*>(
+            heap_caps_malloc(pcm_ring_cap_, MALLOC_CAP_INTERNAL));
+    }
 
     if (rmt_dma_buf_ == nullptr || sym_ring_ == nullptr || pcm_ring_ == nullptr) {
         Serial.println("[SPDIF] Internal SRAM buffer allocation FAILED");
@@ -552,6 +589,7 @@ void SPDIFInputESP32::spdifDecoderTaskCallback(void* arg) {
             }
         }
     }
+    self->task_exited_.store(true, std::memory_order_release);
     vTaskDelete(nullptr);
 }
 

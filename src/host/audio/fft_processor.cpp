@@ -6,7 +6,13 @@
 #include <cmath>
 #include <cstring>
 #include <esp_heap_caps.h>
+#include <freertos/idf_additions.h>
 
+#define NO_TRACED
+#define USE_RESAMPLE_BUFFER false
+#include "AudioTools/CoreAudio/AudioLogger.h"
+#undef LOGD
+#define LOGD(...)
 #include "AudioTools.h"
 #include "AudioTools/CoreAudio/AudioStreamsConverter.h"
 #include "AudioTools/FFT/AudioRealFFT.h"
@@ -18,13 +24,18 @@ using namespace audio_tools;
 constexpr size_t   kBlockFrames       = 256u;  // Matches AudioEngine 96 kHz block size
 constexpr size_t   kBlockSamples      = kBlockFrames * AUDIO_CHANNELS;
 
-// 4096-pt @ 48 kHz mono requires exactly 8192 contiguous stereo frames @ 96 kHz (32 blocks = 85.33 ms).
-// Capturing an entire contiguous 8192-frame buffer atomically before handing off to Core 0 guarantees
-// zero dropped-block phase jumps inside any FFT window, even when Core 0 is preempted by LCD/USB/Wi-Fi.
+// 4096-pt @ 48 kHz mono requires 8192 contiguous stereo frames @ 96 kHz (32 blocks = 85.33 ms).
+// Using 3 lock-free half-window PSRAM slots (3 x 4096 frames = 3 x 32 KB = 96 KB total) gives:
+//   - 50% overlap (42.67 ms hop -> ~15-16 fps responsive spectrum updates)
+//   - Zero capture dead-time while Core 0 computes the FFT on the previous 2 contiguous halves
+//   - Zero dropped-block phase discontinuities inside any 4096-pt Kaiser window.
 constexpr size_t   kCaptureFrames     = static_cast<size_t>(FFT_SIZE) * 2u;   // 8192 stereo frames @ 96 kHz
-constexpr size_t   kCaptureSamples    = kCaptureFrames * AUDIO_CHANNELS;        // 16384 int32_t samples
-constexpr size_t   kCaptureBytes      = kCaptureSamples * sizeof(int32_t);      // 65536 B (64 KB, in PSRAM)
-constexpr uint32_t kMinFftPeriodMs    = 100u;                                   // ~10 fps cap (matches 10 Hz LCD/WS & low CPU0)
+constexpr size_t   kHalfFrames        = kCaptureFrames / 2u;                  // 4096 stereo frames (42.67 ms hop)
+constexpr size_t   kHalfSamples       = kHalfFrames * AUDIO_CHANNELS;         // 8192 int32_t samples
+constexpr size_t   kHalfBytes         = kHalfSamples * sizeof(int32_t);       // 32768 B (32 KB per half slot)
+constexpr size_t   kHalfSlotCount     = 3u;
+constexpr size_t   kTotalCaptureBytes = kHalfBytes * kHalfSlotCount;          // 98304 B (96 KB, in PSRAM)
+constexpr uint32_t kMinFftPeriodMs    = 60u;                                  // ~15-16 fps cap (matches 15 Hz LCD/WS)
 
 constexpr float    kFftMinFreqHz      = 20.0f;
 constexpr float    kFftMaxFreqHz      = 20000.0f;
@@ -80,11 +91,17 @@ struct LogBinMap {
     float    interpFrac;  // Fractional weight [0..1] between interpBin0 and interpBin1
 };
 
-// Atomic single-frame contiguous capture buffer (allocated in 32-byte-aligned Octal PSRAM to keep
-// internal SRAM headroom high; Core 1 fills when g_captureReady == false, Core 0 processes when true).
-int32_t*               g_captureBuf         = nullptr;
-size_t                 g_captureWriteFrames = 0u;   // Core 1 only
+// 3-slot 50%-overlap contiguous capture pool (allocated in 32-byte-aligned PSRAM).
+// Core 1 writes into slot g_writeSlot while Core 0 reads disjoint slots [g_pubSlotA, g_pubSlotB].
+int32_t*               g_capturePool        = nullptr;
+int32_t*               g_halfBuf[kHalfSlotCount]{nullptr, nullptr, nullptr};
+uint8_t                g_writeSlot          = 0u;   // Core 1 only
+uint8_t                g_prevSlot           = 0u;   // Core 1 only
+bool                   g_havePrevHalf       = false;// Core 1 only
+size_t                 g_captureWriteFrames = 0u;   // Core 1 only (0..kHalfFrames)
 uint32_t               g_captureSrcGen      = 0u;   // Core 1 only: tracks source switches mid-capture
+std::atomic<uint8_t>   g_pubSlotA{0};
+std::atomic<uint8_t>   g_pubSlotB{1};
 std::atomic<bool>      g_captureReady{false};
 std::atomic<uint8_t>   g_captureSource{static_cast<uint8_t>(FftSource::Output)};
 
@@ -215,9 +232,9 @@ void onFftResult(AudioFFTBase& fft) {
     publishSnapshot(binsDb, g_activeTaskSrc);
 }
 
-// Runs one complete contiguous 8192-stereo-frame (96 kHz) buffer through
-// ChannelFormatConverterStream -> ResampleStream (2:1) -> AudioRealFFT (4096-pt @ 48 kHz).
-void processCaptureBuffer(const int32_t* stereo96kBuf, FftSource src) {
+// Runs one complete contiguous 8192-stereo-frame (96 kHz) window across two 4096-frame halves
+// through ChannelFormatConverterStream -> ResampleStream (2:1) -> AudioRealFFT (4096-pt @ 48 kHz).
+void processCaptureHalves(const int32_t* halfA, const int32_t* halfB, FftSource src) {
     const AudioInfo mono96k(AUDIO_SAMPLE_RATE, 1, AUDIO_BITS_PER_SAMPLE);
 
     g_activeTaskSrc = src;
@@ -228,23 +245,28 @@ void processCaptureBuffer(const int32_t* stereo96kBuf, FftSource src) {
     g_fftStartUs = micros();
     // Feed in 256-frame (2048 B) chunks so ChannelFormatConverterStream's internal buffer stays small (1 KB).
     constexpr size_t kChunkBytes = kBlockFrames * AUDIO_CHANNELS * sizeof(int32_t);
-    for (size_t offset = 0u; offset < kCaptureFrames; offset += kBlockFrames) {
-        g_fftMono.write(reinterpret_cast<const uint8_t*>(stereo96kBuf + offset * AUDIO_CHANNELS), kChunkBytes);
+    for (size_t offset = 0u; offset < kHalfFrames; offset += kBlockFrames) {
+        g_fftMono.write(reinterpret_cast<const uint8_t*>(halfA + offset * AUDIO_CHANNELS), kChunkBytes);
+    }
+    for (size_t offset = 0u; offset < kHalfFrames; offset += kBlockFrames) {
+        g_fftMono.write(reinterpret_cast<const uint8_t*>(halfB + offset * AUDIO_CHANNELS), kChunkBytes);
     }
 }
 
 void runSynthetic1kSelfTest() {
-    // Generate a clean -6 dBFS 1 kHz stereo sine wave at 96 kHz into g_captureBuf
+    // Generate a clean -6 dBFS 1 kHz stereo sine wave at 96 kHz across half slots 0 & 1
     constexpr float kAmp = 0.5f * 2147483647.0f;
     constexpr float kTwoPiFOverFs = 6.283185307179586f * 1000.0f / static_cast<float>(AUDIO_SAMPLE_RATE);
     for (size_t i = 0u; i < kCaptureFrames; ++i) {
         const int32_t s = static_cast<int32_t>(kAmp * sinf(kTwoPiFOverFs * static_cast<float>(i)));
-        g_captureBuf[i * 2u]      = s;
-        g_captureBuf[i * 2u + 1u] = s;
+        int32_t* dst = (i < kHalfFrames) ? g_halfBuf[0] : g_halfBuf[1];
+        const size_t idx = (i < kHalfFrames) ? i : (i - kHalfFrames);
+        dst[idx * 2u]      = s;
+        dst[idx * 2u + 1u] = s;
     }
 
     // Use a pre-mixer tap (0 dB offset) so self-test verifies true un-offset FFT response
-    processCaptureBuffer(g_captureBuf, FftSource::Usb);
+    processCaptureHalves(g_halfBuf[0], g_halfBuf[1], FftSource::Usb);
 
     const FftSnapshot& snap = g_snapBuf[g_snapReadIdx.load(std::memory_order_acquire)];
     int8_t peakDb = -120;
@@ -268,7 +290,7 @@ void runSynthetic1kSelfTest() {
                   static_cast<unsigned long>(g_lastComputeUs.load(std::memory_order_relaxed)));
 
     // Reset snapshot & frame counter back to clean boot state
-    std::memset(g_captureBuf, 0, kCaptureBytes);
+    std::memset(g_capturePool, 0, kTotalCaptureBytes);
     for (int i = 0; i < 2; ++i) {
         std::memset(g_snapBuf[i].binsDb, static_cast<int8_t>(kFftFloorDb), FFT_LOG_BINS);
         g_snapBuf[i].source   = static_cast<FftSource>(g_fftSource.load(std::memory_order_relaxed));
@@ -299,19 +321,21 @@ void fftCore0Task(void* /*param*/) {
             continue;
         }
 
+        const uint8_t   slotA    = g_pubSlotA.load(std::memory_order_relaxed);
+        const uint8_t   slotB    = g_pubSlotB.load(std::memory_order_relaxed);
         const FftSource frameSrc = static_cast<FftSource>(g_captureSource.load(std::memory_order_acquire));
-        processCaptureBuffer(g_captureBuf, frameSrc);
+        processCaptureHalves(g_halfBuf[slotA], g_halfBuf[slotB], frameSrc);
 
-        // Enforce ~10 fps cadence before releasing the capture buffer back to Core 1
+        // Release published slots immediately so Core 1 never drops the next 42.67 ms half-window
+        g_captureReady.store(false, std::memory_order_release);
+
+        // Enforce ~15-16 fps cap without holding the capture slots locked during sleep
         const uint32_t nowMs   = millis();
         const uint32_t elapsed = static_cast<uint32_t>(nowMs - lastFrameMs);
         if (lastFrameMs != 0u && elapsed < kMinFftPeriodMs) {
             vTaskDelay(pdMS_TO_TICKS(kMinFftPeriodMs - elapsed));
         }
         lastFrameMs = millis();
-
-        // Release capture buffer back to Core 1 for the next contiguous 8192-frame window
-        g_captureReady.store(false, std::memory_order_release);
     }
 }
 
@@ -329,24 +353,30 @@ bool FftProcessor::begin() {
     g_snapSeq.store(0u, std::memory_order_relaxed);
     g_fftFrameCount.store(0u, std::memory_order_relaxed);
     g_lastComputeUs.store(0u, std::memory_order_relaxed);
+    g_writeSlot          = 0u;
+    g_prevSlot           = 0u;
+    g_havePrevHalf       = false;
     g_captureWriteFrames = 0u;
     g_captureReady.store(false, std::memory_order_relaxed);
 
-    // Allocate 64 KB monitoring capture buffer in 32-byte-aligned Octal PSRAM (fallback to internal SRAM)
-    if (g_captureBuf == nullptr) {
-        g_captureBuf = static_cast<int32_t*>(
-            heap_caps_aligned_alloc(32u, kCaptureBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-        if (g_captureBuf == nullptr) {
-            g_captureBuf = static_cast<int32_t*>(
-                heap_caps_aligned_alloc(32u, kCaptureBytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+    // Allocate 96 KB 3-slot half-window pool in 32-byte-aligned PSRAM (fallback to internal SRAM)
+    if (g_capturePool == nullptr) {
+        g_capturePool = static_cast<int32_t*>(
+            heap_caps_aligned_alloc(32u, kTotalCaptureBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+        if (g_capturePool == nullptr) {
+            g_capturePool = static_cast<int32_t*>(
+                heap_caps_aligned_alloc(32u, kTotalCaptureBytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
         }
     }
-    const bool capOk = (g_captureBuf != nullptr);
+    const bool capOk = (g_capturePool != nullptr);
     if (capOk) {
-        std::memset(g_captureBuf, 0, kCaptureBytes);
+        std::memset(g_capturePool, 0, kTotalCaptureBytes);
+        for (size_t s = 0u; s < kHalfSlotCount; ++s) {
+            g_halfBuf[s] = g_capturePool + s * kHalfSamples;
+        }
     }
 
-    // 1. AudioRealFFT: 4096-pt @ 48 kHz mono 32-bit with cached Kaiser(13.5) window (~10 fps)
+    // 1. AudioRealFFT: 4096-pt @ 48 kHz mono 32-bit with cached Kaiser(13.5) window (~15 fps, 50% overlap)
     auto fftCfg = g_realFft.defaultConfig(TX_MODE);
     fftCfg.sample_rate         = FFT_SAMPLE_RATE;
     fftCfg.channels            = 1;
@@ -383,7 +413,7 @@ bool FftProcessor::begin() {
     const bool monoOk = g_fftMono.begin(stereo96k, 1);
 
     g_fftReady = capOk && fftOk && decimOk && monoOk;
-    Serial.printf("[FFT] AudioRealFFT init: %s (%u-pt @ %lu Hz mono, %u log bins, window='%s' cg=%.3f, floor=%.0f dBFS, step=%.1f, cap=%zu B %s)\n",
+    Serial.printf("[FFT] AudioRealFFT init: %s (%u-pt @ %lu Hz mono, 50%% overlap, %u log bins, window='%s' cg=%.3f, floor=%.0f dBFS, step=%.1f, cap=%zu B %s)\n",
                   g_fftReady ? "OK" : "FAILED",
                   static_cast<unsigned>(FFT_SIZE),
                   static_cast<unsigned long>(FFT_SAMPLE_RATE),
@@ -392,8 +422,8 @@ bool FftProcessor::begin() {
                   cg,
                   kFftFloorDb,
                   g_fftDecim.getStepSize(),
-                  kCaptureBytes,
-                  (g_captureBuf != nullptr && esp_ptr_external_ram(g_captureBuf)) ? "PSRAM" : "SRAM");
+                  kTotalCaptureBytes,
+                  (g_capturePool != nullptr && esp_ptr_external_ram(g_capturePool)) ? "PSRAM" : "SRAM");
 
     if (g_fftReady) {
         runSynthetic1kSelfTest();
@@ -404,14 +434,25 @@ bool FftProcessor::begin() {
 bool FftProcessor::startTask() {
     if (!g_fftReady) return false;
 
-    BaseType_t ok = xTaskCreatePinnedToCore(
+    BaseType_t ok = xTaskCreatePinnedToCoreWithCaps(
         fftCore0Task,
         "fft_core0",
         4096,
         nullptr,
         1,  // Low priority on Core 0 so UI/USB/SPDIF/Wi-Fi are never starved
         &g_fftTaskHandle,
-        0);
+        0,
+        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (ok != pdPASS) {
+        ok = xTaskCreatePinnedToCore(
+            fftCore0Task,
+            "fft_core0",
+            4096,
+            nullptr,
+            1,
+            &g_fftTaskHandle,
+            0);
+    }
     Serial.printf("[FFT] Core 0 low-priority FFT task: %s\n", ok == pdPASS ? "OK" : "FAILED");
     return ok == pdPASS;
 }
@@ -433,34 +474,55 @@ FftSource FftProcessor::source() const {
 }
 
 void FftProcessor::pushStereoBlock(const int32_t* interleavedStereo, size_t frameCount) {
-    if (!g_fftReady || g_captureBuf == nullptr || interleavedStereo == nullptr || frameCount == 0u) return;
-
-    // Wait until Core 0 has finished transforming the previous contiguous capture buffer
-    if (g_captureReady.load(std::memory_order_acquire)) {
-        return;
-    }
+    if (!g_fftReady || g_capturePool == nullptr || interleavedStereo == nullptr || frameCount == 0u) return;
 
     // If source tap changed mid-capture, discard partial window so two sources never mix
     const uint32_t curGen = g_sourceGen.load(std::memory_order_acquire);
     if (curGen != g_captureSrcGen) {
         g_captureSrcGen      = curGen;
         g_captureWriteFrames = 0u;
+        g_havePrevHalf       = false;
     }
 
-    size_t toCopy = kCaptureFrames - g_captureWriteFrames;
-    if (frameCount < toCopy) toCopy = frameCount;
+    size_t srcOffset = 0u;
+    while (srcOffset < frameCount) {
+        size_t toCopy = kHalfFrames - g_captureWriteFrames;
+        const size_t rem = frameCount - srcOffset;
+        if (rem < toCopy) toCopy = rem;
 
-    std::memcpy(g_captureBuf + g_captureWriteFrames * AUDIO_CHANNELS,
-                interleavedStereo,
-                toCopy * AUDIO_CHANNELS * sizeof(int32_t));
-    g_captureWriteFrames += toCopy;
+        std::memcpy(g_halfBuf[g_writeSlot] + g_captureWriteFrames * AUDIO_CHANNELS,
+                    interleavedStereo + srcOffset * AUDIO_CHANNELS,
+                    toCopy * AUDIO_CHANNELS * sizeof(int32_t));
+        g_captureWriteFrames += toCopy;
+        srcOffset            += toCopy;
 
-    if (g_captureWriteFrames >= kCaptureFrames) {
-        g_captureWriteFrames = 0u;
-        g_captureSource.store(g_fftSource.load(std::memory_order_relaxed), std::memory_order_relaxed);
-        g_captureReady.store(true, std::memory_order_release);
-        if (g_fftTaskHandle != nullptr) {
-            xTaskNotifyGive(g_fftTaskHandle);
+        if (g_captureWriteFrames >= kHalfFrames) {
+            g_captureWriteFrames = 0u;
+
+            if (!g_havePrevHalf) {
+                // First fresh half-window: store as previous half and advance to an idle slot
+                if (g_captureReady.load(std::memory_order_acquire)) {
+                    // Core 0 still busy on older slots; wait cleanly in our disjoint write slot
+                    continue;
+                }
+                g_prevSlot     = g_writeSlot;
+                g_havePrevHalf = true;
+                g_writeSlot    = static_cast<uint8_t>((g_writeSlot + 1u) % kHalfSlotCount);
+            } else if (!g_captureReady.load(std::memory_order_acquire)) {
+                // Core 0 is idle: publish contiguous [g_prevSlot, g_writeSlot] and move to the 3rd disjoint slot
+                g_pubSlotA.store(g_prevSlot, std::memory_order_relaxed);
+                g_pubSlotB.store(g_writeSlot, std::memory_order_relaxed);
+                g_captureSource.store(g_fftSource.load(std::memory_order_relaxed), std::memory_order_relaxed);
+                g_captureReady.store(true, std::memory_order_release);
+                if (g_fftTaskHandle != nullptr) {
+                    xTaskNotifyGive(g_fftTaskHandle);
+                }
+                g_prevSlot  = g_writeSlot;
+                g_writeSlot = static_cast<uint8_t>((g_writeSlot + 1u) % kHalfSlotCount);
+            } else {
+                // Core 0 still computing previous FFT: stay in disjoint g_writeSlot without touching published slots
+                g_havePrevHalf = false;
+            }
         }
     }
 }

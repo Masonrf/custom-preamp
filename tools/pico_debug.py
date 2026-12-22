@@ -25,12 +25,13 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import shutil
 import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Dict, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 try:
     import serial
@@ -168,8 +169,8 @@ class PicoCli:
         self.od_release(CH_RESET_N)
 
     def enter_bootloader(self, target: str) -> None:
-        """Put 'host' or 'bt' into ROM UART download mode (resets both chips)."""
-        if target == "host":
+        """Put 'host' (including 'host-n8r2') or 'bt' into ROM UART download mode (resets both chips)."""
+        if target in ("host", "host-n8r2"):
             boot_ch, other_ch = CH_HOST_BOOT, CH_BT_BOOT
         elif target == "bt":
             boot_ch, other_ch = CH_BT_BOOT, CH_HOST_BOOT
@@ -190,6 +191,8 @@ class PicoCli:
 def target_config(target: str, args: argparse.Namespace) -> Tuple[str, str]:
     if target == "host":
         return "esp32-host", args.host_port
+    if target == "host-n8r2":
+        return "esp32-host-n8r2", args.host_port
     if target == "bt":
         return "esp32-bt", args.bt_port
     raise ValueError(f"Unknown target: {target}")
@@ -333,6 +336,141 @@ def cmd_raw(args: argparse.Namespace) -> int:
     return 0
 
 
+def discover_test_suites(filter_name: Optional[str]) -> List[str]:
+    test_dir = REPO_ROOT / "test"
+    suites = sorted(
+        d.name for d in test_dir.iterdir()
+        if d.is_dir() and d.name.startswith("test_")
+    )
+    if filter_name:
+        suites = [s for s in suites if filter_name in s]
+    return suites
+
+
+def cmd_test(args: argparse.Namespace) -> int:
+    pio = find_pio()
+    env_name, port = target_config(args.target, args)
+    suites = discover_test_suites(args.filter)
+    if not suites:
+        print(f"ERROR: No test suites found matching '{args.filter}'.", file=sys.stderr)
+        return 1
+
+    upload_env = os.environ.copy()
+    esptool_cfg = REPO_ROOT / "esptool.cfg"
+    if esptool_cfg.is_file():
+        upload_env.setdefault("ESPTOOL_CFGFILE", str(esptool_cfg))
+
+    summary_re = re.compile(r"^(\d+)\s+Tests\s+(\d+)\s+Failures\s+(\d+)\s+Ignored", re.MULTILINE)
+    total_tests = 0
+    total_failures = 0
+    total_ignored = 0
+    suite_failures: List[str] = []
+
+    for suite in suites:
+        print(f"\n====================================================================")
+        print(f"HARDWARE TEST SUITE: {suite} ({env_name} on {port})")
+        print(f"====================================================================")
+
+        # 1. Build test binary
+        build_res = subprocess.run(
+            [pio, "test", "-e", env_name, "-f", suite, "--without-uploading", "--without-testing"],
+            cwd=str(REPO_ROOT),
+        )
+        if build_res.returncode != 0:
+            suite_failures.append(f"{suite} (build failed)")
+            continue
+
+        # 2. Enter download mode & upload test binary
+        with PicoCli(args.cli_port) as cli:
+            cli.enter_bootloader(args.target)
+
+        up_res = subprocess.run(
+            [
+                pio, "test", "-e", env_name, "-f", suite,
+                "--without-building", "--without-testing",
+                "--upload-port", port,
+            ],
+            cwd=str(REPO_ROOT),
+            env=upload_env,
+        )
+        if up_res.returncode != 0:
+            with PicoCli(args.cli_port) as cli:
+                cli.release_all_control_lines()
+            suite_failures.append(f"{suite} (upload failed)")
+            continue
+
+        # 3. Open UART BEFORE resetting so early Unity output is never missed
+        captured = []
+        match = None
+        ser = open_uart_port(port, args.baud)
+        try:
+            time.sleep(0.05)
+            with PicoCli(args.cli_port) as cli:
+                cli.reset_board()
+
+            deadline = time.monotonic() + args.timeout
+            buf = ""
+            while time.monotonic() < deadline:
+                n = ser.in_waiting
+                if n > 0:
+                    chunk = ser.read(n).decode("utf-8", errors="replace")
+                    sys.stdout.write(chunk)
+                    sys.stdout.flush()
+                    captured.append(chunk)
+                    buf += chunk.replace("\r\n", "\n").replace("\r", "\n")
+                    m = summary_re.search(buf)
+                    if m:
+                        # Drain trailing OK/FAIL line
+                        time.sleep(0.15)
+                        rem = ser.read(ser.in_waiting or 0).decode("utf-8", errors="replace")
+                        if rem:
+                            sys.stdout.write(rem)
+                            sys.stdout.flush()
+                        match = m
+                        break
+                else:
+                    time.sleep(0.01)
+        finally:
+            if ser.is_open:
+                ser.close()
+
+        if match is None:
+            print(f"\n[FAIL] {suite}: timed out after {args.timeout}s waiting for Unity summary!")
+            suite_failures.append(f"{suite} (timeout)")
+            continue
+
+        t_cnt, f_cnt, i_cnt = map(int, match.groups())
+        total_tests += t_cnt
+        total_failures += f_cnt
+        total_ignored += i_cnt
+        if f_cnt > 0 or t_cnt == 0:
+            suite_failures.append(f"{suite} ({f_cnt} failures / {t_cnt} tests)")
+
+    print(f"\n====================================================================")
+    print(f"HARDWARE TEST TOTAL ({env_name}): {total_tests} Tests, {total_failures} Failures, {total_ignored} Ignored")
+    print(f"====================================================================")
+
+    if args.reflash:
+        print(f"\nReflashing production firmware for {env_name}...")
+        flash_args = argparse.Namespace(
+            cli_port=args.cli_port,
+            host_port=args.host_port,
+            bt_port=args.bt_port,
+            target=args.target,
+            skip_build=False,
+            no_reset=False,
+        )
+        rc = cmd_flash(flash_args)
+        if rc != 0:
+            print("ERROR: Failed to reflash production firmware!", file=sys.stderr)
+            return rc
+
+    if suite_failures:
+        print("FAILED SUITES:", ", ".join(suite_failures))
+        return 1
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         description="Control the Pi Pico Debugger for preamp-esp32 flashing and testing."
@@ -354,7 +492,7 @@ def build_parser() -> argparse.ArgumentParser:
     s_boot.set_defaults(func=cmd_bootloader)
 
     s_flash = sub.add_parser("flash", help="Build, enter download mode, upload, and reset board")
-    s_flash.add_argument("target", choices=("host", "bt"))
+    s_flash.add_argument("target", choices=("host", "host-n8r2", "bt"))
     s_flash.add_argument("--skip-build", action="store_true", help="Upload existing build without recompiling")
     s_flash.add_argument("--no-reset", action="store_true", help="Do not reset board after upload")
     s_flash.set_defaults(func=cmd_flash)
@@ -369,6 +507,14 @@ def build_parser() -> argparse.ArgumentParser:
     s_raw = sub.add_parser("cmd", help="Send a raw command to the Pi Pico Debugger CLI (COM5)")
     s_raw.add_argument("command", nargs="+")
     s_raw.set_defaults(func=cmd_raw)
+
+    s_test = sub.add_parser("test", help="Build, flash, and run PlatformIO Unity unit tests on live hardware")
+    s_test.add_argument("target", choices=("host", "host-n8r2", "bt"))
+    s_test.add_argument("-f", "--filter", default=None, help="Run only suites matching substring (e.g. test_dsp_core)")
+    s_test.add_argument("--timeout", type=float, default=30.0, help="Per-suite Unity timeout in seconds (default: 30)")
+    s_test.add_argument("--baud", type=int, default=DEFAULT_BAUD, help=f"UART baud rate (default: {DEFAULT_BAUD})")
+    s_test.add_argument("--reflash", action="store_true", help="Reflash production firmware after tests finish")
+    s_test.set_defaults(func=cmd_test)
 
     return p
 

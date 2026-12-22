@@ -154,6 +154,7 @@ private:
 
     TaskHandle_t          decoder_task_    = nullptr;
     std::atomic<bool>     running_{false};
+    std::atomic<bool>     task_exited_{true};
     std::atomic<bool>     locked_{false};
     std::atomic<uint32_t> detected_rate_hz_{0};
 };

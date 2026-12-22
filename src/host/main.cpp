@@ -1,6 +1,7 @@
 #include <Arduino.h>
 #include <esp_heap_caps.h>
 
+#include "audio/audio_debug.h"
 #include "audio/audio_engine.h"
 #include "config.h"
 #include "hw/board_hw.h"
@@ -8,13 +9,16 @@
 #include "pins_host.h"
 #include "telemetry.h"
 #include "ui/ui_manager.h"
+#include "web/web_manager.h"
 
 namespace {
 
 SettingsStore g_settings;
 BoardHw       g_hw;
 AudioEngine   g_audio;
+AudioDebug    g_debug;
 UiManager     g_ui;
+WebManager    g_web;
 
 }  // namespace
 
@@ -34,34 +38,44 @@ void setup() {
                   static_cast<unsigned long>(ESP.getPsramSize()),
                   heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
 
-    // 1. Load persisted user settings (backlight, amp on/off delays, master & input mix) on Core 0
+    // 1. Load persisted user settings (backlight, amp on/off delays, master & input mix, EQ, Wi-Fi) on Core 0
     g_settings.begin();
-    const UserSettings& cfg = g_settings.get();
+    const UserSettings cfg = g_settings.get();
     g_hw.setAmpOnDelayMs(cfg.ampOnDelayMs);
     g_hw.setAmpOffDelaySec(cfg.ampOffDelaySec);
-    g_audio.setMasterVolume(cfg.masterVolDb, cfg.masterMuted);
+    g_audio.setMasterVolume(cfg.masterVolDb, cfg.masterPan, cfg.masterMuted);
     for (uint8_t i = 0; i < AUDIO_INPUT_COUNT; ++i) {
         g_audio.setInputMix(i, cfg.inputVolDb[i], cfg.inputPan[i], cfg.inputMuted[i]);
     }
+    g_audio.setEqConfig(cfg.eq);
     g_audio.setFftSource(cfg.fftSource);
 
-    // 2. Initialize all 4 audio inputs (Codec I2S0, BT I2S1, USB UAC1, S/PDIF RMT) and prime DAC silence
+    // 2. Initialize UART debug generators & QualityAnalysisStream before starting Core 1 audio task
+    g_debug.begin();
+    g_audio.setDebug(&g_debug);
+
+    // 3. Initialize all 4 audio inputs + full-duplex USB audio (Codec I2S0, BT I2S1, USB UAC2 RXTX, S/PDIF RMT)
     if (g_audio.begin()) {
-        // 3. Start Core 1 real-time audio passthrough & per-source detection task
+        // 4. Start Core 1 real-time audio mixer, 10-band EQ & per-source detection task
         g_audio.startTask();
 
-        // 4. Amplifier startup sequence: settle codec/rails, then hold AMP OFF (standby)
+        // 5. Amplifier startup sequence: settle codec/rails, then hold AMP OFF (standby)
         //    until audio is detected (or release ON immediately if ampOffDelaySec == 0).
         g_hw.completeStartupSequence();
     } else {
         Serial.println("[AUDIO] Init failed; keeping amplifier in reset!");
     }
 
-    // 5. Initialize Core 0 user inputs (rotary encoder + switch) and LCD/Touch UI
+    // 6. Initialize Core 0 user inputs (rotary encoder + switch), LCD/Touch UI, Wi-Fi/HTTP/WS, and UART debug CLI
     g_hw.beginEncoder();
+    g_ui.setWebManager(&g_web);
     if (g_ui.begin(g_hw, g_audio, g_settings)) {
         g_ui.startTask();
     }
+    if (g_web.begin(g_hw, g_audio, g_settings, g_ui)) {
+        g_web.startTask();
+    }
+    g_debug.startTasks(g_audio, g_hw, g_settings, g_ui, g_web);
 }
 
 void loop() {
@@ -74,20 +88,25 @@ void loop() {
             reportedStreaming = true;
             const BoardStatus st = g_hw.status();
             const UsbDiagStats ud = g_audio.usbDiagStats();
-            Serial.printf("[AUDIO] Pipeline active (%lu blocks, cpu0=%u%% cpu1=%u%%, amp=%s, srcMask=0x%02X, usb=%s/%luHz fill=%.1f%% uflow=%lu, spdif=%s/%luHz, fft=%lu frm/%lu us, Free SRAM=%zu B, Free PSRAM=%lu B)\n",
+            char netStr[32]{};
+            g_web.copyStatusLine(netStr, sizeof(netStr));
+            Serial.printf("[AUDIO] Pipeline active (%lu blocks, cpu0=%u%% cpu1=%u%%, amp=%s, srcMask=0x%02X, eqPre=-%.1fdB, usb=%s/%luHz rxFill=%.1f%% uflow=%lu tx=%s, spdif=%s/%luHz, fft=%lu frm/%lu us, %s, Free SRAM=%zu B, Free PSRAM=%lu B)\n",
                           static_cast<unsigned long>(blocks),
                           static_cast<unsigned>(g_ui.cpu0Percent()),
                           static_cast<unsigned>(g_ui.cpu1Percent()),
                           st.ampFault ? "FAULT" : (st.ampInReset ? "OFF" : "ON"),
                           static_cast<unsigned>(st.audioSourceMask),
+                          g_audio.eqPeakBoostDb(),
                           g_audio.isUsbStreaming() ? "STREAM" : (g_audio.isUsbMounted() ? "MOUNT" : "IDLE"),
                           static_cast<unsigned long>(g_audio.usbSampleRateHz()),
                           ud.asrcLevelPct,
                           static_cast<unsigned long>(ud.asrcUnderflows),
+                          g_audio.isUsbTxStreaming() ? "STREAM" : "IDLE",
                           g_audio.isSpdifLocked() ? "LOCK" : "UNLOCK",
                           static_cast<unsigned long>(g_audio.spdifSampleRateHz()),
                           static_cast<unsigned long>(g_audio.fftFrameCount()),
                           static_cast<unsigned long>(g_audio.fftLastComputeUs()),
+                          netStr,
                           heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
                           static_cast<unsigned long>(ESP.getFreePsram()));
         }

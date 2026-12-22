@@ -20,6 +20,22 @@ inline uint32_t elapsedSince(uint32_t nowMs, uint32_t sinceMs) {
 
 }  // namespace
 
+BoardHw::BoardHw() {
+    mutex_ = xSemaphoreCreateMutexStatic(&mutexBuf_);
+}
+
+void BoardHw::lock() const {
+    if (mutex_ != nullptr) {
+        xSemaphoreTake(mutex_, portMAX_DELAY);
+    }
+}
+
+void BoardHw::unlock() const {
+    if (mutex_ != nullptr) {
+        xSemaphoreGive(mutex_);
+    }
+}
+
 void BoardHw::initSafeBootGpios() {
     // Hold amplifier safely in reset until codec I2S clocks are running
     pinMode(PIN_AMP_RESET_N, OUTPUT);
@@ -109,29 +125,43 @@ void BoardHw::completeStartupSequence() {
 }
 
 void BoardHw::triggerManualAmpReset() {
-    if (ampState_ == AmpState::InBootReset) return;
+    lock();
+    if (ampState_ == AmpState::InBootReset) {
+        unlock();
+        return;
+    }
     const uint32_t nowMs = millis();
     retryCount_          = 0;
     hadPriorFault_       = false;
     lastAudioDetectedMs_ = nowMs;
-    Serial.println("[AMP] Manual RESETn pulse triggered (250 ms LOW -> AMP ON)");
     beginAmpResetPulse(nowMs);
+    manualResetSeq_.fetch_add(1u, std::memory_order_release);
+    unlock();
+    Serial.println("[AMP] Manual RESETn pulse triggered (250 ms LOW -> AMP ON)");
 }
 
 void BoardHw::setAudioDetected(bool detected, uint8_t sourceMask) {
+    lock();
     audioDetected_          = detected;
     audioSourceMask_        = sourceMask;
     status_.audioDetected   = detected;
     status_.audioSourceMask = sourceMask;
+    unlock();
 }
 
 void BoardHw::setAmpOnDelayMs(uint16_t ms) {
+    lock();
     ampOnDelayMs_ = SettingsStore::clampAmpOnDelayMs(ms);
+    unlock();
 }
 
 void BoardHw::setAmpOffDelaySec(uint16_t sec) {
     const uint16_t clamped = SettingsStore::clampAmpOffDelaySec(sec);
-    if (clamped == ampOffDelaySec_) return;
+    lock();
+    if (clamped == ampOffDelaySec_) {
+        unlock();
+        return;
+    }
     ampOffDelaySec_ = clamped;
 
     const uint32_t nowMs = millis();
@@ -141,6 +171,28 @@ void BoardHw::setAmpOffDelaySec(uint16_t sec) {
         // Restart silence countdown cleanly when user adjusts the timeout
         lastAudioDetectedMs_ = nowMs;
     }
+    unlock();
+}
+
+uint16_t BoardHw::ampOnDelayMs() const {
+    lock();
+    const uint16_t v = ampOnDelayMs_;
+    unlock();
+    return v;
+}
+
+uint16_t BoardHw::ampOffDelaySec() const {
+    lock();
+    const uint16_t v = ampOffDelaySec_;
+    unlock();
+    return v;
+}
+
+BoardStatus BoardHw::status() const {
+    lock();
+    const BoardStatus copy = status_;
+    unlock();
+    return copy;
 }
 
 void BoardHw::beginAmpResetPulse(uint32_t nowMs) {
@@ -319,6 +371,7 @@ void BoardHw::updateAmpFsm(uint32_t nowMs) {
 void BoardHw::update() {
     const uint32_t nowMs = millis();
 
+    lock();
     if (encoderReady_) {
         // Full quadrature produces 4 counts per mechanical detent
         const int64_t detent = g_encoder.getCount() / 4;
@@ -335,16 +388,21 @@ void BoardHw::update() {
 
     pollStatusPins();
     updateAmpFsm(nowMs);
+    unlock();
 }
 
 int32_t BoardHw::consumeEncoderDelta() {
+    lock();
     const int32_t d = pendingDelta_;
     pendingDelta_   = 0;
+    unlock();
     return d;
 }
 
 bool BoardHw::consumeButtonPressed() {
+    lock();
     const bool p        = pendingButtonPress_;
     pendingButtonPress_ = false;
+    unlock();
     return p;
 }

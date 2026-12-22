@@ -1,6 +1,10 @@
 #pragma once
 
+#include <atomic>
 #include <stdint.h>
+
+#include <freertos/FreeRTOS.h>
+#include <freertos/semphr.h>
 
 #include "config.h"
 
@@ -19,6 +23,8 @@ struct BoardStatus {
 
 class BoardHw {
 public:
+    BoardHw();
+
     // Must be called immediately at boot before I2S/LCD initialization.
     void initSafeBootGpios();
 
@@ -32,14 +38,17 @@ public:
     // Immediately initiates a 250 ms RESETn LOW pulse, clears fault lockout, and brings amp ON.
     void triggerManualAmpReset();
 
+    // Monotonic counter incremented on every manual amp reset (allows LCD flash on Web UI resets).
+    uint32_t manualResetSeq() const { return manualResetSeq_.load(std::memory_order_acquire); }
+
     // Updates audio-detection input from Core 0 (debounced per-source mask).
     void setAudioDetected(bool detected, uint8_t sourceMask);
 
     // Configurable audio-detect -> amp ON delay (0..10000 ms) and no-audio -> amp OFF delay (0=Never, 10..3600 s).
     void     setAmpOnDelayMs(uint16_t ms);
     void     setAmpOffDelaySec(uint16_t sec);
-    uint16_t ampOnDelayMs() const { return ampOnDelayMs_; }
-    uint16_t ampOffDelaySec() const { return ampOffDelaySec_; }
+    uint16_t ampOnDelayMs() const;
+    uint16_t ampOffDelaySec() const;
 
     // Polls encoder, button, hardware status pins, and non-blocking amp standby/fault FSM.
     // Call regularly from Core 0.
@@ -51,7 +60,7 @@ public:
     // Returns true once per debounced encoder button press (falling edge).
     bool consumeButtonPressed();
 
-    BoardStatus status() const { return status_; }
+    BoardStatus status() const;
 
 private:
     enum class AmpState : uint8_t {
@@ -63,13 +72,18 @@ private:
         Cooldown,
     };
 
+    void lock() const;
+    void unlock() const;
     void beginAmpResetPulse(uint32_t nowMs);
     void enterStandbyReset(uint32_t nowMs, const char* reason);
     void releaseAmpToNormal(uint32_t nowMs, const char* reason);
     void pollStatusPins();
     void updateAmpFsm(uint32_t nowMs);
 
-    BoardStatus status_{};
+    mutable StaticSemaphore_t mutexBuf_{};
+    mutable SemaphoreHandle_t mutex_  = nullptr;
+    std::atomic<uint32_t>     manualResetSeq_{0};
+    BoardStatus               status_{};
     AmpState    ampState_             = AmpState::InBootReset;
     uint32_t    ampStateTimestampMs_  = 0;
     uint32_t    lastFaultClearedMs_   = 0;

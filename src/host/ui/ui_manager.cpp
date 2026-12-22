@@ -8,12 +8,14 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/idf_additions.h>
 #include <freertos/task.h>
-#include <math.h>
+#include <cmath>
+#include <cstring>
 #include <stdio.h>
 
 #include "../audio/audio_engine.h"
 #include "../hw/board_hw.h"
 #include "../hw/settings_store.h"
+#include "../web/web_manager.h"
 #include "config.h"
 #include "pins_host.h"
 #include "telemetry.h"
@@ -50,11 +52,11 @@ constexpr uint16_t COL_MUTED       = rgb565(122, 150, 168); // #7A96A8 secondary
 constexpr uint16_t COL_DARK_TEXT   = rgb565(4, 24, 18);     // #041812 dark text on emerald/amber
 
 constexpr float    kMeterFloorDb          = -80.0f;
-constexpr float    kMeterFallDbPerSec     = 240.0f; // Real-time bargraph decay rate (dB/s)
-constexpr float    kPeakReleaseDbPerSec   = 24.0f;  // Smooth peak-hold release after 1 s hold (dB/s)
+constexpr float    kMeterFallDbPerSec     = 180.0f; // Real-time bargraph decay rate (dB/s)
+constexpr float    kPeakReleaseDbPerSec   = 18.0f;  // Smooth peak-hold release after 1 s hold (dB/s)
 constexpr float    kMeterRedrawEpsDb      = 1.0f;   // Minimum dB change to push a partial meter region (~1 px)
-constexpr uint32_t kLiveRefreshIntervalMs = 50u;    // 20 Hz partial-region meter refresh
-constexpr uint32_t kFftPushIntervalMs     = 100u;   // 10 Hz FFT SPI push (matches 10 Hz WS, saves ~50% Core 0 SPI load)
+constexpr uint32_t kLiveRefreshIntervalMs = 66u;    // ~15 Hz partial-region meter refresh (saves Core 0 SPI time)
+constexpr uint32_t kFftPushIntervalMs     = 66u;    // ~15 Hz FFT SPI push (matches 15 Hz 50%-overlap FFT & WS telemetry)
 constexpr uint32_t kAmpResetFlashMs       = 900u;
 
 constexpr const char* kSidebarLabels[5]   = {"MIX", "EQ", "FFT", "MTR", "SYS"};
@@ -273,17 +275,177 @@ const char* touchSensorName(int sensorType) {
 
 }  // namespace
 
+UiManager::UiManager() {
+    telemMutex_ = xSemaphoreCreateMutexStatic(&telemMutexBuf_);
+    for (uint8_t i = 0; i < METER_CHANNEL_COUNT; ++i) {
+        liveTelemetry_.meterRms[i]  = static_cast<int8_t>(kMeterFloorDb);
+        liveTelemetry_.meterPeak[i] = static_cast<int8_t>(kMeterFloorDb);
+    }
+}
+
+void UiManager::readLiveTelemetry(UiLiveTelemetry& out) const {
+    if (telemMutex_ != nullptr) xSemaphoreTake(telemMutex_, portMAX_DELAY);
+    out = liveTelemetry_;
+    if (telemMutex_ != nullptr) xSemaphoreGive(telemMutex_);
+}
+
+void UiManager::publishLiveTelemetry() {
+    if (hw_ == nullptr) return;
+    const BoardStatus st = hw_->status();
+
+    auto clampDbI8 = [](float db) -> int8_t {
+        if (db < -120.0f) db = -120.0f;
+        if (db > 0.0f)    db = 0.0f;
+        return static_cast<int8_t>(lroundf(db));
+    };
+
+    UiLiveTelemetry next{};
+    for (uint8_t i = 0; i < kInputCount; ++i) {
+        const bool active = !inputMuted_[i] && isInputSourceLive(i, st);
+        next.meterRms[i * 2u]      = clampDbI8(active ? liveInLeftDb_[i]  : kMeterFloorDb);
+        next.meterRms[i * 2u + 1u] = clampDbI8(active ? liveInRightDb_[i] : kMeterFloorDb);
+        next.meterPeak[i * 2u]     = clampDbI8(active ? peakInLeftDb_[i]  : kMeterFloorDb);
+        next.meterPeak[i * 2u + 1u]= clampDbI8(active ? peakInRightDb_[i] : kMeterFloorDb);
+    }
+    next.meterRms[8]    = clampDbI8(liveLeftDb_);
+    next.meterRms[9]    = clampDbI8(liveRightDb_);
+    next.meterPeak[8]   = clampDbI8(peakLeftDb_);
+    next.meterPeak[9]   = clampDbI8(peakRightDb_);
+    next.cpu0Pct        = cpu0Pct_;
+    next.cpu1Pct        = cpu1Pct_;
+    next.sramUsedPct    = sramUsedPct_;
+    next.psramUsedPct   = psramUsedPct_;
+
+    if (telemMutex_ != nullptr) xSemaphoreTake(telemMutex_, portMAX_DELAY);
+    liveTelemetry_ = next;
+    if (telemMutex_ != nullptr) xSemaphoreGive(telemMutex_);
+}
+
+void UiManager::pushEqToAudioAndSettings() {
+    EqConfig eq{};
+    eq.bypassed = eqBypassed_;
+    for (uint8_t i = 0; i < EQ_BAND_COUNT; ++i) {
+        eq.bands[i].enabled = eqEnabled_[i];
+        eq.bands[i].type    = eqType_[i];
+        eq.bands[i].freqHz  = eqFreqHz_[i];
+        eq.bands[i].gainDb  = eqGainDb_[i];
+        eq.bands[i].q       = eqQ_[i];
+    }
+    if (audio_ != nullptr) {
+        audio_->setEqConfig(eq);
+    }
+    if (settings_ != nullptr) {
+        settings_->setEqConfig(eq);
+    }
+}
+
+void UiManager::syncFromExternalState(uint32_t nowMs) {
+    if (settings_ != nullptr) {
+        const uint16_t rev = settings_->stateRev();
+        if (rev != lastSyncedStateRev_) {
+            lastSyncedStateRev_ = rev;
+            const UserSettings cfg = settings_->get();
+
+            std::strncpy(deviceName_, cfg.deviceName, sizeof(deviceName_) - 1u);
+            deviceName_[sizeof(deviceName_) - 1u] = '\0';
+
+            const uint8_t newBl = SettingsStore::clampBacklightPct(cfg.backlightPct);
+            if (newBl != backlightPct_) {
+                backlightPct_ = newBl;
+                if (displayAwake_) {
+                    appliedBacklightPct_ = static_cast<float>(backlightPct_);
+                    applyBacklightPwm(appliedBacklightPct_);
+                }
+            }
+
+            masterVolDb_  = cfg.masterVolDb;
+            masterMuted_  = cfg.masterMuted;
+            for (uint8_t i = 0; i < kInputCount; ++i) {
+                inputVolDb_[i] = cfg.inputVolDb[i];
+                inputPan_[i]   = cfg.inputPan[i];
+                inputMuted_[i] = cfg.inputMuted[i];
+            }
+
+            eqBypassed_ = cfg.eq.bypassed;
+            for (uint8_t i = 0; i < EQ_BAND_COUNT; ++i) {
+                eqEnabled_[i] = cfg.eq.bands[i].enabled;
+                eqType_[i]    = cfg.eq.bands[i].type;
+                eqFreqHz_[i]  = cfg.eq.bands[i].freqHz;
+                eqGainDb_[i]  = cfg.eq.bands[i].gainDb;
+                eqQ_[i]       = cfg.eq.bands[i].q;
+            }
+            eqFftOverlay_ = cfg.eqFftOverlay;
+
+            const uint8_t newFftSrc = static_cast<uint8_t>(cfg.fftSource);
+            if (newFftSrc != fftSourceIdx_ && newFftSrc <= static_cast<uint8_t>(FftSource::Output)) {
+                fftSourceIdx_ = newFftSrc;
+                for (uint8_t b = 0; b < FFT_LOG_BINS; ++b) {
+                    fftDispDb_[b]   = FFT_FLOOR_DB;
+                    fftPeakDb_[b]   = FFT_FLOOR_DB;
+                    fftTargetDb_[b] = static_cast<int8_t>(FFT_FLOOR_DB);
+                }
+            }
+            extRedrawPending_ = true;
+        }
+    }
+
+    // Rate-limit full-screen SPI redraws from rapid external (WebUI) slider drags (~8 Hz max)
+    // so dragging sliders over WebSocket never saturates Core 0 SPI bandwidth.
+    if (extRedrawPending_ && static_cast<uint32_t>(nowMs - lastExtRedrawMs_) >= 120u) {
+        extRedrawPending_ = false;
+        lastExtRedrawMs_  = nowMs;
+        dirty_            = true;
+    }
+
+    if (hw_ != nullptr) {
+        const uint32_t rstSeq = hw_->manualResetSeq();
+        if (rstSeq != lastSyncedResetSeq_) {
+            lastSyncedResetSeq_   = rstSeq;
+            ampResetFlashUntilMs_ = nowMs + kAmpResetFlashMs;
+            if (screen_ == Screen::System) {
+                dirty_ = true;
+            }
+        }
+    }
+
+    if (web_ != nullptr) {
+        char nextWifi[sizeof(lastWifiStatusLine_)];
+        web_->copyStatusLine(nextWifi, sizeof(nextWifi));
+        if (std::strcmp(nextWifi, lastWifiStatusLine_) != 0) {
+            std::strncpy(lastWifiStatusLine_, nextWifi, sizeof(lastWifiStatusLine_) - 1u);
+            lastWifiStatusLine_[sizeof(lastWifiStatusLine_) - 1u] = '\0';
+            if (screen_ == Screen::System) {
+                dirty_ = true;
+            }
+        }
+    }
+}
+
 bool UiManager::begin(BoardHw& hw, AudioEngine& audio, SettingsStore& settings) {
     hw_       = &hw;
     audio_    = &audio;
     settings_ = &settings;
 
-    backlightPct_        = SettingsStore::clampBacklightPct(settings_->get().backlightPct);
+    const UserSettings cfg = settings_->get();
+    std::strncpy(deviceName_, cfg.deviceName, sizeof(deviceName_) - 1u);
+    deviceName_[sizeof(deviceName_) - 1u] = '\0';
+
+    backlightPct_        = SettingsStore::clampBacklightPct(cfg.backlightPct);
     appliedBacklightPct_ = static_cast<float>(backlightPct_);
-    masterVolDb_         = SettingsStore::clampVolumeDb(settings_->get().masterVolDb);
-    masterMuted_         = settings_->get().masterMuted;
-    fftSourceIdx_        = static_cast<uint8_t>(settings_->get().fftSource);
-    eqFftOverlay_        = settings_->get().eqFftOverlay;
+    masterVolDb_         = SettingsStore::clampVolumeDb(cfg.masterVolDb);
+    masterMuted_         = cfg.masterMuted;
+    fftSourceIdx_        = static_cast<uint8_t>(cfg.fftSource);
+    eqFftOverlay_        = cfg.eqFftOverlay;
+    eqBypassed_          = cfg.eq.bypassed;
+    for (uint8_t i = 0; i < EQ_BAND_COUNT; ++i) {
+        eqEnabled_[i] = cfg.eq.bands[i].enabled;
+        eqType_[i]    = cfg.eq.bands[i].type;
+        eqFreqHz_[i]  = cfg.eq.bands[i].freqHz;
+        eqGainDb_[i]  = cfg.eq.bands[i].gainDb;
+        eqQ_[i]       = cfg.eq.bands[i].q;
+    }
+    lastSyncedStateRev_  = settings_->stateRev();
+    lastSyncedResetSeq_  = hw_->manualResetSeq();
     displayAwake_        = true;
     const uint32_t nowMs = millis();
     lastDisplayActivityMs_ = nowMs;
@@ -296,13 +458,14 @@ bool UiManager::begin(BoardHw& hw, AudioEngine& audio, SettingsStore& settings) 
         fftTargetDb_[b] = static_cast<int8_t>(FFT_FLOOR_DB);
     }
 
-    // Sync initial master volume, per-input mix states, FFT tap (loaded from NVS), and jack status to AudioEngine
-    audio_->setMasterVolume(masterVolDb_, masterMuted_);
+    // Sync initial master volume/pan, per-input mix states, EQ, FFT tap (loaded from NVS), and jack status to AudioEngine
+    audio_->setMasterVolume(masterVolDb_, cfg.masterPan, masterMuted_);
+    audio_->setEqConfig(cfg.eq);
     audio_->setFftSource(static_cast<FftSource>(fftSourceIdx_));
     for (uint8_t i = 0; i < kInputCount; ++i) {
-        inputVolDb_[i] = SettingsStore::clampVolumeDb(settings_->get().inputVolDb[i]);
-        inputPan_[i]   = SettingsStore::clampPanPct(settings_->get().inputPan[i]);
-        inputMuted_[i] = settings_->get().inputMuted[i];
+        inputVolDb_[i] = SettingsStore::clampVolumeDb(cfg.inputVolDb[i]);
+        inputPan_[i]   = SettingsStore::clampPanPct(cfg.inputPan[i]);
+        inputMuted_[i] = cfg.inputMuted[i];
         audio_->setInputMix(i, inputVolDb_[i], inputPan_[i], inputMuted_[i]);
     }
     audio_->setAnalogJackConnected(hw_->status().analogJack);
@@ -364,7 +527,7 @@ bool UiManager::startTask() {
     BaseType_t ok = xTaskCreatePinnedToCore(
         uiTaskTrampoline,
         "ui_core0",
-        6144,
+        3584,
         this,
         2,
         nullptr,
@@ -507,9 +670,10 @@ void UiManager::taskLoop() {
     for (;;) {
         const uint32_t nowMs = millis();
 
-        // 1. Update live per-source audio meters, audio detection, and 64-bin FFT display
+        // 1. Update live per-source audio meters, audio detection, and 32-bin FFT display
         updateAudioMeters(nowMs);
         updateFftDisplay(nowMs);
+        syncFromExternalState(nowMs);
 
         // 2. Poll encoder, push switch, hardware status pins, and amp standby/fault FSM on Core 0
         hw_->update();
@@ -635,8 +799,8 @@ void UiManager::updateFftDisplay(uint32_t nowMs) {
         }
     }
 
-    const float barFall  = 240.0f * dtSec;
-    const float peakFall = 24.0f * dtSec;
+    const float barFall  = 180.0f * dtSec;
+    const float peakFall = 18.0f * dtSec;
     bool changed = false;
 
     for (uint8_t b = 0; b < FFT_LOG_BINS; ++b) {
@@ -738,6 +902,8 @@ void UiManager::updateAudioMeters(uint32_t nowMs) {
     } else if (elapsedSince(nowMs, peakRightTimeMs_) >= METER_PEAK_HOLD_MS) {
         peakRightDb_ = fmaxf(liveRightDb_, peakRightDb_ - pkDrop);
     }
+
+    publishLiveTelemetry();
 }
 
 void UiManager::sampleSystemStats(uint32_t /*nowMs*/) {
@@ -795,11 +961,13 @@ void UiManager::sampleSystemStats(uint32_t /*nowMs*/) {
     if (sysHistCount_ < kSysHistLen) {
         ++sysHistCount_;
     }
+    publishLiveTelemetry();
 }
 
 void UiManager::triggerAmpResetFeedback(uint32_t nowMs) {
     ampResetFlashUntilMs_ = nowMs + kAmpResetFlashMs;
     hw_->triggerManualAmpReset();
+    lastSyncedResetSeq_   = hw_->manualResetSeq();
     dirty_ = true;
 }
 
@@ -824,7 +992,8 @@ void UiManager::adjustActiveEqParam(int32_t steps, bool fineStep) {
             float nextDb = eqGainDb_[b] + static_cast<float>(steps) * stepDb;
             if (nextDb < EQ_GAIN_MIN_DB) nextDb = EQ_GAIN_MIN_DB;
             if (nextDb > EQ_GAIN_MAX_DB) nextDb = EQ_GAIN_MAX_DB;
-            eqGainDb_[b] = roundf(nextDb * 2.0f) * 0.5f;
+            eqGainDb_[b]  = roundf(nextDb * 2.0f) * 0.5f;
+            eqEnabled_[b] = true;
             break;
         }
         case EqParam::Q: {
@@ -843,6 +1012,7 @@ void UiManager::adjustActiveEqParam(int32_t steps, bool fineStep) {
             break;
         }
     }
+    pushEqToAudioAndSettings();
 }
 
 uint8_t UiManager::focusCountForScreen(Screen s) const {
@@ -933,7 +1103,9 @@ void UiManager::handleEncoder(int32_t delta, bool pressed) {
                     constexpr int32_t kTypeCount = static_cast<int32_t>(EqFilterType::Count);
                     int32_t next = (static_cast<int32_t>(eqType_[eqSelectedBand_]) + delta) % kTypeCount;
                     if (next < 0) next += kTypeCount;
-                    eqType_[eqSelectedBand_] = static_cast<EqFilterType>(next);
+                    eqType_[eqSelectedBand_]    = static_cast<EqFilterType>(next);
+                    eqEnabled_[eqSelectedBand_] = true;
+                    pushEqToAudioAndSettings();
                     break;
                 }
                 case EqEditTarget::Freq:
@@ -1093,6 +1265,7 @@ void UiManager::handleEncoder(int32_t delta, bool pressed) {
                 toggleEqFftOverlay();
             } else if (focusIdx_ == 2) {
                 eqBypassed_ = !eqBypassed_;
+                pushEqToAudioAndSettings();
                 dirty_ = true;
             } else {
                 eqSelectedBand_ = static_cast<uint8_t>(focusIdx_ - 3);
@@ -1304,6 +1477,7 @@ void UiManager::handleTap(int16_t x, int16_t y, bool isDrag) {
                 eqBypassed_  = !eqBypassed_;
                 eqInBandBox_ = false;
                 focusIdx_    = 2;
+                pushEqToAudioAndSettings();
                 dirty_ = true;
                 return;
             }
@@ -1317,7 +1491,9 @@ void UiManager::handleTap(int16_t x, int16_t y, bool isDrag) {
                 const uint8_t next = static_cast<uint8_t>(
                     (static_cast<uint8_t>(eqType_[eqSelectedBand_]) + 1u) %
                     static_cast<uint8_t>(EqFilterType::Count));
-                eqType_[eqSelectedBand_] = static_cast<EqFilterType>(next);
+                eqType_[eqSelectedBand_]    = static_cast<EqFilterType>(next);
+                eqEnabled_[eqSelectedBand_] = true;
+                pushEqToAudioAndSettings();
                 eqInBandBox_ = true;
                 eqSubFocus_  = 0;
                 dirty_ = true;
@@ -1490,9 +1666,13 @@ void UiManager::drawHwStatusBadges(int16_t rightX, int16_t y) {
 void UiManager::drawSubHeader(const char* title, bool backFocused, bool showDefaultBadges) {
     // Row 1 (y=0..18): Consistent top hardware status strip across every page
     g_sprite.fillRect(0, 0, LCD_WIDTH, 38, COL_HEADER);
+    // Keep header label within the 82 px left zone (x=6..88, before AMP ON badge at x=91)
+    char hdrName[14];
+    std::strncpy(hdrName, deviceName_, 13u);
+    hdrName[13] = '\0';
     g_sprite.setTextDatum(ML_DATUM);
     g_sprite.setTextColor(COL_MUTED, COL_HEADER);
-    g_sprite.drawString(DEFAULT_DEVICE_NAME, 6, 9, 1);
+    g_sprite.drawString(hdrName, 6, 9, 1);
     if (showDefaultBadges) {
         drawHwStatusBadges(317, 2);
     }
@@ -1688,79 +1868,18 @@ void UiManager::drawHorizontalSlider(int16_t x, int16_t y, int16_t w, int16_t h,
 }
 
 float UiManager::evalEqPreviewDb(float xNorm01) const {
-    if (eqBypassed_) return 0.0f;
-    float sum = 0.0f;
+    if (eqBypassed_ || audio_ == nullptr) return 0.0f;
     constexpr float kLogRange = 3.0f;  // log10(20000 / 20)
     const float f = 20.0f * powf(10.0f, xNorm01 * kLogRange);
-    for (uint8_t i = 0; i < EQ_BAND_COUNT; ++i) {
-        const EqFilterType ft = eqType_[i];
-        const float g  = eqGainDb_[i];
-        const float fc = eqFreqHz_[i];
-        const float q  = eqQ_[i];
-        const float bx = log10f(fc / 20.0f) / kLogRange;
-
-        switch (ft) {
-            case EqFilterType::Peak: {
-                if (fabsf(g) < 0.05f) break;
-                const float sigma = 0.095f / sqrtf(fmaxf(q, 0.1f));
-                const float d = (xNorm01 - bx) / sigma;
-                sum += g * expf(-0.5f * d * d);
-                break;
-            }
-            case EqFilterType::LowShelf: {
-                if (fabsf(g) < 0.05f) break;
-                const float slope = 12.0f + 8.0f * fminf(q, 3.0f);
-                sum += g / (1.0f + expf((xNorm01 - bx) * slope));
-                break;
-            }
-            case EqFilterType::HighShelf: {
-                if (fabsf(g) < 0.05f) break;
-                const float slope = 12.0f + 8.0f * fminf(q, 3.0f);
-                sum += g / (1.0f + expf(-(xNorm01 - bx) * slope));
-                break;
-            }
-            case EqFilterType::LowPass: {
-                const float r = f / fc;
-                const float r2 = r * r;
-                const float invQ = 1.0f / fmaxf(q, 0.1f);
-                const float denom = sqrtf((1.0f - r2) * (1.0f - r2) + (r * invQ) * (r * invQ));
-                const float mag = 1.0f / fmaxf(denom, 0.05f);
-                sum += 20.0f * log10f(fmaxf(mag, 0.01f));
-                break;
-            }
-            case EqFilterType::HighPass: {
-                const float r = fc / f;
-                const float r2 = r * r;
-                const float invQ = 1.0f / fmaxf(q, 0.1f);
-                const float denom = sqrtf((1.0f - r2) * (1.0f - r2) + (r * invQ) * (r * invQ));
-                const float mag = 1.0f / fmaxf(denom, 0.05f);
-                sum += 20.0f * log10f(fmaxf(mag, 0.01f));
-                break;
-            }
-            case EqFilterType::Notch: {
-                const float sigma = 0.045f / sqrtf(fmaxf(q, 0.1f));
-                const float d = (xNorm01 - bx) / sigma;
-                sum -= 18.0f * expf(-0.5f * d * d);
-                break;
-            }
-            case EqFilterType::AllPass:
-            case EqFilterType::Count:
-                break;
-        }
-    }
-    if (sum < EQ_GAIN_MIN_DB) sum = EQ_GAIN_MIN_DB;
-    if (sum > EQ_GAIN_MAX_DB) sum = EQ_GAIN_MAX_DB;
-    return sum;
+    float db = audio_->evalEqResponseDb(f);
+    if (db < EQ_GAIN_MIN_DB) db = EQ_GAIN_MIN_DB;
+    if (db > EQ_GAIN_MAX_DB) db = EQ_GAIN_MAX_DB;
+    return db;
 }
 
 float UiManager::maxEqPreviewBoostDb() const {
-    if (eqBypassed_) return 0.0f;
-    float peak = 0.0f;
-    for (int i = 0; i <= 48; ++i) {
-        const float v = evalEqPreviewDb(static_cast<float>(i) / 48.0f);
-        if (v > peak) peak = v;
-    }
-    return peak;
+    if (eqBypassed_ || audio_ == nullptr) return 0.0f;
+    return audio_->eqPeakBoostDb();
 }
 
 void UiManager::drawEqCurvePlot(int16_t gx, int16_t gy, int16_t gw, int16_t gh,
@@ -1777,13 +1896,31 @@ void UiManager::drawEqCurvePlot(int16_t gx, int16_t gy, int16_t gw, int16_t gh,
     }
     g_sprite.drawFastHLine(gx, zeroY, gw, COL_BORDER);
 
+    // Snapshot published Cytomic TPT SVF stage coefficients once per plot redraw (tear-free & fast)
+    EqStageCoeffs stages[EQ_BAND_COUNT]{};
+    bool  snapBypassed = eqBypassed_;
+    float snapBoostDb  = 0.0f;
+    if (audio_ != nullptr) {
+        audio_->copyEqStages(stages, snapBypassed, snapBoostDb);
+    }
+
+    auto evalSnapDb = [&](float xNorm01) -> float {
+        if (eqBypassed_ || snapBypassed || audio_ == nullptr) return 0.0f;
+        constexpr float kLogRange = 3.0f;
+        const float f = 20.0f * powf(10.0f, xNorm01 * kLogRange);
+        float db = eq_math::evaluateCombinedResponseDb(stages, static_cast<double>(AUDIO_SAMPLE_RATE), f);
+        if (db < EQ_GAIN_MIN_DB) db = EQ_GAIN_MIN_DB;
+        if (db > EQ_GAIN_MAX_DB) db = EQ_GAIN_MAX_DB;
+        return db;
+    };
+
     const uint16_t curveCol = eqBypassed_ ? COL_MUTED : COL_EMERALD;
     int16_t prevX = gx;
     int16_t prevY = zeroY;
 
     for (int16_t dx = 0; dx <= gw; dx += 2) {
         const float xNorm = static_cast<float>(dx) / static_cast<float>(gw);
-        const float db = evalEqPreviewDb(xNorm);
+        const float db = evalSnapDb(xNorm);
         const int16_t cy = static_cast<int16_t>(zeroY - (db / EQ_GAIN_MAX_DB) * (static_cast<float>(gh) * 0.44f));
         const int16_t cx = static_cast<int16_t>(gx + dx);
 
@@ -1806,14 +1943,15 @@ void UiManager::drawEqCurvePlot(int16_t gx, int16_t gy, int16_t gw, int16_t gh,
         for (uint8_t i = 0; i < EQ_BAND_COUNT; ++i) {
             const float xNorm = log10f(eqFreqHz_[i] / 20.0f) / kLogRange;
             const int16_t bx = static_cast<int16_t>(gx + xNorm * static_cast<float>(gw));
-            const float db = evalEqPreviewDb(xNorm);
+            const float db = evalSnapDb(xNorm);
             const int16_t by = static_cast<int16_t>(zeroY - (db / EQ_GAIN_MAX_DB) * (static_cast<float>(gh) * 0.44f));
             const bool sel = bandActive && (i == eqSelectedBand_);
-            const bool active = !eqBypassed_ &&
+            const bool active = !eqBypassed_ && eqEnabled_[i] &&
                 (fabsf(eqGainDb_[i]) > 0.05f ||
                  eqType_[i] == EqFilterType::LowPass ||
                  eqType_[i] == EqFilterType::HighPass ||
-                 eqType_[i] == EqFilterType::Notch);
+                 eqType_[i] == EqFilterType::Notch ||
+                 eqType_[i] == EqFilterType::AllPass);
             if (sel) {
                 g_sprite.fillCircle(bx, by, 4, COL_TEXT);
                 g_sprite.drawCircle(bx, by, 4, COL_EMERALD);
@@ -1995,19 +2133,24 @@ void UiManager::drawEqualizerPlotBox() {
         g_sprite.drawRoundRect(257, 46, 50, 13, 2, COL_EMERALD);
     }
 
+    const float preGainDb = maxEqPreviewBoostDb();
     char preBuf[28];
-    snprintf(preBuf, sizeof(preBuf), "PRE-GAIN: -%.1f dB", maxEqPreviewBoostDb());
+    snprintf(preBuf, sizeof(preBuf), "PRE-GAIN: -%.1f dB", preGainDb);
     g_sprite.setTextDatum(TR_DATUM);
-    g_sprite.setTextColor(maxEqPreviewBoostDb() > 0.1f ? COL_AMBER : COL_MUTED, COL_CARD);
+    g_sprite.setTextColor(preGainDb > 0.1f ? COL_AMBER : COL_MUTED, COL_CARD);
     g_sprite.drawString(preBuf, 306, 126, 1);
 }
 
 void UiManager::drawHomeScreen() {
     // 1. Full-width Top Header Strip (y=0..18 — identical to subpage Row 1)
     g_sprite.fillRect(0, 0, LCD_WIDTH, 19, COL_HEADER);
+    // Keep header label within the 82 px left zone (x=6..88, before AMP ON badge at x=91)
+    char hdrName[14];
+    std::strncpy(hdrName, deviceName_, 13u);
+    hdrName[13] = '\0';
     g_sprite.setTextDatum(ML_DATUM);
     g_sprite.setTextColor(COL_MUTED, COL_HEADER);
-    g_sprite.drawString(DEFAULT_DEVICE_NAME, 6, 9, 1);
+    g_sprite.drawString(hdrName, 6, 9, 1);
     drawHwStatusBadges(317, 2);
     g_sprite.drawFastHLine(0, 18, LCD_WIDTH, COL_BORDER);
 
@@ -2523,7 +2666,7 @@ void UiManager::drawSystemScreen() {
 
     g_sprite.setTextDatum(TL_DATUM);
     g_sprite.setTextColor(blFg, blBg);
-    g_sprite.drawString(blEditing ? "LCD Backlight (Turn to adjust)" : "LCD Backlight (32 kHz PWM)",
+    g_sprite.drawString(blEditing ? "LCD Backlight (Turn to adjust)" : "LCD Backlight",
                         16, 122, 1);
 
     char blStr[8];
@@ -2618,7 +2761,7 @@ void UiManager::drawSystemScreen() {
              st.audioDetected ? "Audio ON" : "No Audio");
     g_sprite.setTextDatum(MC_DATUM);
     g_sprite.setTextColor(COL_CYAN, COL_CARD);
-    g_sprite.drawString("IP: WiFi Pending", 237, 209, 1);
+    g_sprite.drawString(lastWifiStatusLine_, 237, 209, 1);
     g_sprite.setTextColor(st.audioDetected ? COL_EMERALD : COL_MUTED, COL_CARD);
     g_sprite.drawString(upBuf, 237, 223, 1);
 }

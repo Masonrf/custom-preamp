@@ -34,7 +34,7 @@ constexpr uint32_t FFT_SAMPLE_RATE           = 48000;   // Decimated 2:1 from 96
 constexpr uint16_t FFT_SIZE                  = 4096;
 constexpr uint8_t  FFT_LOG_BINS              = 32;
 constexpr float    FFT_FLOOR_DB              = -100.0f; // FFT display & snapshot floor (dBFS)
-constexpr uint32_t TELEMETRY_INTERVAL_MS     = 100;     // 10 Hz WebSocket binary telemetry
+constexpr uint32_t TELEMETRY_INTERVAL_MS     = 66;      // ~15 Hz WebSocket binary telemetry (5-15 Hz spec)
 
 // --- Display (ILI9341V) & Backlight PWM ---
 constexpr uint16_t LCD_WIDTH                 = 320;

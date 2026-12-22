@@ -2,14 +2,16 @@
 
 #include <stdint.h>
 
-// ESP32-Host (ESP32-S3-WROOM-1U-N16R8) GPIO Pin Definitions
+// ESP32-Host (ESP32-S3-WROOM-1U-N16R8 / N8R2) GPIO Pin Definitions
 // Matches the hardware pinout in README.md.
 //
 // Reserved / Do NOT assign in firmware:
 //   GPIO  0 : BOOTMODE hardware strap (external pull-up; HIGH = SPI boot, LOW = download)
-//   GPIO 35 : Reserved for Octal (OPI) PSRAM (internal / NC)
-//   GPIO 36 : Reserved for Octal (OPI) PSRAM (internal / NC)
-//   GPIO 37 : Reserved for Octal (OPI) PSRAM (internal / NC)
+//   N16R8 (Octal OPI PSRAM, default):
+//     GPIO 35, 36, 37 : Reserved for Octal PSRAM (internal / NC); SPDIF/LCD use GPIO 3, 46, 45
+//   N8R2 (Quad QSPI PSRAM, -DPREAMP_HOST_N8R2=1):
+//     GPIO 35, 36, 37 : Free — used for original SPDIF (35), LCD reset n (36), LCD RS (37)
+//     GPIO  3, 45, 46 : Unmodified hardware straps (JTAGMODE, SPIMODE, BOOTMODE2)
 
 // --- TI TAC5242 Codec (I2S_NUM_0, full-duplex RXTX_MODE leader) ---
 constexpr int PIN_CODEC_ERR        = 4;   // Input, active HIGH (driven by error latch; no internal pull)
@@ -29,15 +31,24 @@ constexpr int PIN_USB_DM           = 19;  // Bidirectional (differential pair; n
 constexpr int PIN_USB_DP           = 20;  // Bidirectional (differential pair; never enable internal pulls)
 
 // --- S/PDIF Digital Input (RMT peripheral) ---
+#if defined(PREAMP_HOST_N8R2)
+constexpr int PIN_SPDIF_IN         = 35;  // Input (external pull-up; original N8R2 Quad PSRAM pin)
+#else
 constexpr int PIN_SPDIF_IN         = 3;   // Input (external pull-up; JTAGMODE strap ignored when EFUSE=0)
+#endif
 
 // --- LCD Display (ILI9341V, 4-line SPI on FSPI / SPI2) ---
 constexpr int PIN_LCD_CS           = 10;  // Output, active LOW (no internal pull)
 constexpr int PIN_LCD_MOSI         = 11;  // Output (no internal pull)
 constexpr int PIN_LCD_SCLK         = 12;  // Output (no internal pull)
 constexpr int PIN_LCD_MISO         = 13;  // Input  (no internal pull)
+#if defined(PREAMP_HOST_N8R2)
+constexpr int PIN_LCD_RS           = 37;  // Output, D/C (external pull-down; original N8R2 Quad PSRAM pin)
+constexpr int PIN_LCD_RST          = 36;  // Output, active LOW (external pull-down; original N8R2 Quad PSRAM pin)
+#else
 constexpr int PIN_LCD_RS           = 45;  // Output, D/C (external pull-down; SPIMODE strap; no internal pull)
 constexpr int PIN_LCD_RST          = 46;  // Output, active LOW (external pull-down; BOOTMODE2 strap; no internal pull)
+#endif
 constexpr int PIN_LCD_BL           = 38;  // Output, active HIGH PWM (external pull-down; no internal pull)
 
 // --- Capacitive Touch Panel (FT6336G, I2C @ 400 kHz, addr 0x38) ---

@@ -11,40 +11,26 @@
 #include <atomic>
 #include <cstring>
 
-// Disable ResampleStream's internal out_buffer so AdaptiveResamplingStream's
-// internal ResampleStream never calls p_out->flush() on TransformationReader's
-// QueueStream (in audio-tools v1.3.0, QueueStream::flush() calls clear() and
-// wipes buffered audio on every 1024-byte flush). FormatConverterStream::begin()
-// still explicitly enables buffering on its own sampleRateConverter -> I2SStream.
-#define USE_RESAMPLE_BUFFER false
-
 #include "AudioTools.h"
 #include "AudioTools/Communication/A2DPStream.h"
-#include "AudioTools/Communication/AdaptiveResamplingStream.h"
-#include "AudioTools/Concurrency/RTOS/MutexRTOS.h"
-#include "AudioTools/Concurrency/SynchronizedBuffer.h"
 
 #include "config.h"
 #include "pins_bt.h"
+#include "stereo_asrc.h"
 
 namespace {
 
 constexpr size_t   kA2dpBufferBytes    = 8192;   // ~46 ms at 44.1 kHz / 16-bit stereo
-constexpr size_t   kAsrcRingBytes      = 24576;  // ~139 ms at 44.1 kHz / 16-bit stereo (50% target = ~70 ms)
+constexpr size_t   kAsrcFrames         = 4096;   // 32 KB ring (~92.9 ms @ 44.1 kHz; +/-46 ms BT burst jitter margin)
 constexpr size_t   kFeedChunkBytes     = 512;    // 128 stereo 16-bit frames
-constexpr size_t   kAudioReadBytes     = 512;    // 128 stereo 16-bit frames (~2.9 ms input -> ~2.9 ms output)
-constexpr size_t   kSilenceFrames      = 256;    // 256 stereo 32-bit frames (~2.67 ms at 96 kHz)
+constexpr size_t   kOutBlockFrames     = 256;    // 256 stereo 32-bit frames (~2.67 ms at 96 kHz)
 constexpr uint32_t kDefaultBtRateHz    = 44100;
 
 using namespace audio_tools;
 
-A2DPStream                  g_a2dp;
-RingBuffer<uint8_t>         g_asrcRing{kAsrcRingBytes};
-MutexRecursiveRTOS          g_asrcMutex;
-SynchronizedBuffer<uint8_t> g_asrcSyncBuf{g_asrcRing, g_asrcMutex, true};
-AdaptiveResamplingStream    g_adaptive{g_asrcSyncBuf, 0.5f};
-I2SStream                   g_i2sOut;
-FormatConverterStream       g_converter{g_i2sOut};
+A2DPStream g_a2dp;
+StereoAsrc g_asrc;
+I2SStream  g_i2sOut;
 
 // Cross-core coordination (Core 0 A2DP/feed <-> Core 1 ASRC/I2S)
 std::atomic<uint32_t> g_pendingSampleRate{kDefaultBtRateHz};
@@ -140,21 +126,17 @@ void btFeedTask(void* /*param*/) {
         }
 
         size_t got = g_a2dp.readBytes(feedBuf, toRead);
-        if (got > 0) {
-            // Non-blocking write into ASRC backing buffer; drop excess if Host I2S is paused
-            g_adaptive.write(feedBuf, got);
+        if (got >= 4u) {
+            // Lock-free write into Cubic Hermite StereoAsrc (16->32-bit shift); drops excess if Host I2S is paused
+            g_asrc.writeStereo16(reinterpret_cast<const int16_t*>(feedBuf), got / 4u);
         }
     }
 }
 
-// Core 1: Real-time ASRC read -> 96 kHz / 32-bit conversion -> I2S follower TX
+// Core 1: Real-time Cubic Hermite ASRC (44.1/48 kHz -> 96 kHz / 32-bit) -> I2S follower TX
 void btAudioTask(void* /*param*/) {
-    static uint8_t readBuf[kAudioReadBytes];
-    static int32_t silenceBuf[kSilenceFrames * AUDIO_CHANNELS];
-    std::memset(silenceBuf, 0, sizeof(silenceBuf));
-
-    AudioInfo inInfo(kDefaultBtRateHz, 2, 16);
-    const AudioInfo outInfo(AUDIO_SAMPLE_RATE, AUDIO_CHANNELS, AUDIO_BITS_PER_SAMPLE);
+    static int32_t outBuf[kOutBlockFrames * AUDIO_CHANNELS];
+    uint32_t activeRate = kDefaultBtRateHz;
 
     for (;;) {
         // Handle sample rate changes or playback stop resets once Core 0 writer is quiescent
@@ -165,38 +147,25 @@ void btAudioTask(void* /*param*/) {
             g_resetRequested.store(false, std::memory_order_release);
 
             const uint32_t newRate = g_pendingSampleRate.load(std::memory_order_acquire);
-            g_adaptive.end();
-            if (isReconfig && newRate != static_cast<uint32_t>(inInfo.sample_rate)) {
-                inInfo.sample_rate = newRate;
-                g_converter.end();
-                g_converter.begin(inInfo, outInfo);
-                Serial.printf("[BT] Pipeline reconfigured: %lu Hz/16-bit -> %lu Hz/%u-bit\n",
-                              static_cast<unsigned long>(inInfo.sample_rate),
+            if (isReconfig && newRate > 0u && newRate != activeRate) {
+                activeRate = newRate;
+                Serial.printf("[BT] StereoAsrc reconfigured: %lu Hz/16-bit -> %lu Hz/%u-bit (Cubic Hermite)\n",
+                              static_cast<unsigned long>(activeRate),
                               static_cast<unsigned long>(AUDIO_SAMPLE_RATE),
                               AUDIO_BITS_PER_SAMPLE);
             }
-            g_asrcSyncBuf.reset();
-            g_adaptive.begin(inInfo);
+            g_asrc.reset(activeRate, AUDIO_SAMPLE_RATE);
         }
 
-        size_t readLen = 0;
-        if (g_adaptive.isPrimed()) {
-            readLen = g_adaptive.readBytes(readBuf, sizeof(readBuf));
-            readLen &= ~static_cast<size_t>(3);  // Whole 16-bit stereo frames
-        }
-
-        if (readLen > 0) {
-            g_converter.write(readBuf, readLen);
-            g_asrcBytesOut.fetch_add(static_cast<uint32_t>(readLen), std::memory_order_relaxed);
+        const bool active = g_asrc.readStereo(outBuf, kOutBlockFrames);
+        const size_t written = g_i2sOut.write(reinterpret_cast<const uint8_t*>(outBuf), sizeof(outBuf));
+        if (written > 0u) {
+            if (active) {
+                g_asrcBytesOut.fetch_add(static_cast<uint32_t>(written), std::memory_order_relaxed);
+            }
             g_i2sBlocksSent.fetch_add(1u, std::memory_order_relaxed);
         } else {
-            // Keep follower I2S DMA fed with silence (paced by Host BCLK/WCLK; 50 ms timeout)
-            size_t written = g_i2sOut.write(reinterpret_cast<const uint8_t*>(silenceBuf), sizeof(silenceBuf));
-            if (written > 0) {
-                g_i2sBlocksSent.fetch_add(1u, std::memory_order_relaxed);
-            } else {
-                vTaskDelay(pdMS_TO_TICKS(5));
-            }
+            vTaskDelay(pdMS_TO_TICKS(5));
         }
     }
 }
@@ -253,25 +222,12 @@ void setup() {
                   PIN_BT_I2S_WCLK,
                   PIN_BT_I2S_DOUT);
 
-    // 2. Initialize ASRC jitter buffer and 16-bit -> 96 kHz / 32-bit format converter
-    const AudioInfo inInfo(kDefaultBtRateHz, 2, 16);
-    const AudioInfo outInfo(AUDIO_SAMPLE_RATE, AUDIO_CHANNELS, AUDIO_BITS_PER_SAMPLE);
-
-    // Critically-damped PID & ±0.5% range prevent bang-bang limit cycling (default p=0.005
-    // slams step_size rail-to-rail on small fill errors) and keep TransformationReader
-    // inside its 1% byte_factor_changed deadband (no dynamic read-buffer resizes).
-    g_adaptive.setStepRangePercent(0.5f);
-    g_adaptive.setStartFillPercent(50.0f);
-    g_adaptive.setPIDParameters(0.00015f, 0.00001f, 0.00005f);
-    g_adaptive.setMinRecalculateInterval(20);
-    g_adaptive.setMaxStepChangeRate(0.01f);
-    const bool asrcOk = g_adaptive.begin(inInfo);
-
-    const bool convOk = g_converter.begin(inInfo, outInfo);
-    Serial.printf("[BT] ASRC + FormatConverter init: ASRC=%s Conv=%s (ring=%zu B)\n",
+    // 2. Initialize lock-free Cubic Hermite StereoAsrc (44.1/48 kHz -> 96 kHz / 32-bit in one pass)
+    const bool asrcOk = g_asrc.begin(kAsrcFrames, kDefaultBtRateHz, AUDIO_SAMPLE_RATE, false);
+    Serial.printf("[BT] Cubic-Hermite StereoAsrc init: %s (ring=%zu frm / %zu B)\n",
                   asrcOk ? "OK" : "FAILED",
-                  convOk ? "OK" : "FAILED",
-                  kAsrcRingBytes);
+                  kAsrcFrames,
+                  kAsrcFrames * sizeof(StereoAsrc::Frame));
 
     // 3. Initialize Bluetooth Classic A2DP sink ("mason-preamp") on Core 0
     g_a2dp.addNotifyAudioChange(g_rateObserver);
@@ -307,10 +263,10 @@ void setup() {
                   heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
 
     // 4. Launch Core 0 A2DP feed task and Core 1 real-time ASRC/I2S TX task
-    xTaskCreatePinnedToCore(btFeedTask,  "bt_feed",  4096, nullptr, 4, nullptr, 0);
-    xTaskCreatePinnedToCore(btAudioTask, "bt_audio", 6144, nullptr, 5, nullptr, 1);
+    xTaskCreatePinnedToCore(btFeedTask,  "bt_feed",  3584, nullptr, 4, nullptr, 0);
+    xTaskCreatePinnedToCore(btAudioTask, "bt_audio", 3584, nullptr, 5, nullptr, 1);
 
-    Serial.println("[BT] Tasks started (Core 0: A2DP+feed+heartbeat, Core 1: ASRC+conv+I2S TX)");
+    Serial.println("[BT] Tasks started (Core 0: A2DP+feed+heartbeat, Core 1: Cubic-Hermite ASRC+I2S TX)");
 }
 
 void loop() {

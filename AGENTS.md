@@ -9,21 +9,21 @@ See [`README.md`](README.md) for the complete architecture, subsystem specificat
 * **Do NOT edit `platformio.ini`** unless explicit permission is given.
 * **Do NOT edit pinouts or hardware configurations** in `README.md` (pin tables, codec straps, pull resistor specs).
 * **Always keep `README.md` and `AGENTS.md` in sync** whenever architecture, module structure, features, software contracts, or tooling change.
-* **Prompt before replacing external library classes with local implementations:** Always use the external library classes explicitly outlined in `README.md` (e.g., `arduino-audio-tools` `USBAudioStream`, `AdaptiveResamplingStream`, `ResampleStream`, `InputMixer`, `VolumeStream`, `I2SStream`, etc.). Always ask the user for confirmation before creating a local implementation instead of using an external library class specified in `README.md`.
+* **Prompt before replacing external library classes with local implementations:** Always use the external library classes explicitly outlined in `README.md` (e.g., `arduino-audio-tools` `USBAudioStream`, `InputMixer`, `VolumeStream`, `I2SStream`, `AudioRealFFT`, `QualityAnalysisStream`, etc.; note that `StereoAsrc` in `include/stereo_asrc.h` is the approved local lock-free Cubic Hermite ASRC replacing `AdaptiveResamplingStream`). Always ask the user for confirmation before creating a local implementation instead of using an external library class specified in `README.md`.
 * **Prompt before making UI changes & keep `tools/display_ui_preview.html` in sync:** Always ask the user for confirmation before modifying the LCD UI (`src/host/ui/`), unless the user explicitly requested that specific UI change. Whenever any LCD UI layout, visual styling, touch hit area, or rotary-encoder navigation changes, always update [`tools/display_ui_preview.html`](tools/display_ui_preview.html) to stay in sync with the firmware.
 * **Core / IDF version:** This workspace builds on `framework-arduinoespressif32 4.x` (ESP-IDF `6.x`). Always use Arduino-ESP32 3.x/4.x APIs (e.g., `ledcAttach()`, not removed 2.x `ledcSetup()` / `ledcAttachPin()`). On `esp32-bt`, keep `#include "esp32-hal-alloc-bt-classic-mem.h"` so `initArduino()` does not release Classic BT controller memory before `A2DPStream::begin()` runs.
-* **PSRAM vs. internal SRAM allocation:** With 8 MB Octal PSRAM enabled, large non-real-time UI buffers (such as a full-screen 320x240 RGB565 `TFT_eSprite` at 153.6 KB via `setAttribute(PSRAM_ENABLE, true)`) can live in PSRAM, while Core 1 real-time audio buffers, DMA descriptors, and hot DSP state must remain in internal SRAM.
+* **PSRAM vs. internal SRAM allocation:** With PSRAM enabled (8 MB Octal on `esp32-host` / 2 MB Quad SPI on `esp32-host-n8r2`; ~556 KB used at runtime), large non-real-time Core 0 buffers (320x240 RGB565 `TFT_eSprite`, 96 KB 3-slot 50%-overlap FFT capture pool, 64 KB QA SPSC ring, 16 KB USB TX raw SPSC ring, 16 KB S/PDIF `pcm_ring_` & `StereoAsrc` ring, 25 KB continuous 48 kHz A-weighted meter SPSC ring, WebManager JSON/Wi-Fi scan buffers) and **non-flash-writing Core 0 task stacks** (`meter_core0`, `fft_core0`, `usb_feed`, `usb_tx`, `spdif_feed`, `spdif_decoder`, `qa_core0`, `uart_cli` via `xTaskCreatePinnedToCoreWithCaps(..., MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)`) live in PSRAM, keeping ~80 KB of internal SRAM free at runtime. Keep flash/NVS-writing task stacks (`ui_core0`, `web_core0`, `httpd`), Core 1 real-time audio buffers, I2S/RMT DMA buffers, TinyUSB RX/TX FIFOs (`12 × 294 = 3528 B <= 4096 B`), USB RX `StereoAsrc` ring (`8 KB`), and hot DSP state strictly in internal SRAM.
 * **Real-time audio loop safety:** Never perform dynamic heap allocations (`malloc`/`new`/`String`), blocking I/O (I2C/SPI/NVS/Wi-Fi), or heavy locks inside the real-time audio loop on Core 1.
 
 ## Build, Upload & Verification Requirements
 
 Compiling alone is **not** sufficient for firmware changes. Unless the user explicitly asks for build-only work (or the board/debugger is disconnected), every firmware change must be **built, flashed to the board, and verified via live UART logs** before reporting completion:
 
-1. **Build:** Compile the target environment (`esp32-host` or `esp32-bt`). Build **both** environments (`pio run`) whenever modifying shared headers in `include/`.
-2. **Upload:** Flash the updated image to the board via `tools/pico_debug.py flash host` and/or `tools/pico_debug.py flash bt` (see below).
+1. **Build:** Compile the target environment (`esp32-host`, `esp32-host-n8r2`, or `esp32-bt`). Build **all** default environments (`pio run`) whenever modifying shared headers in `include/`.
+2. **Upload:** Flash the matching image to the board via `tools/pico_debug.py flash host` (for `N16R8`), `tools/pico_debug.py flash host-n8r2` (for `N8R2`), and/or `tools/pico_debug.py flash bt` (see below). Never flash an `esp32-host-n8r2` (`qio_qspi`) image onto an `N16R8` (`qio_opi`) board or vice versa.
 3. **Verify on hardware:** Immediately capture boot and runtime logs using `tools/pico_debug.py monitor <host|bt|both> --reset --seconds 10` and confirm:
    - Clean boot with no panics, `Guru Meditation Error`, watchdog resets, brownouts, or boot loops.
-   - Expected platform health (e.g., ~8 MB Octal PSRAM initialized on `esp32-host`, healthy free internal SRAM).
+   - Expected platform health (e.g., ~8 MB Octal PSRAM initialized on `esp32-host` or ~2 MB Quad SPI PSRAM on `esp32-host-n8r2`, healthy free internal SRAM).
    - Expected behavior/init output for the feature or fix being changed.
 4. **Cross-chip changes:** When changes touch both MCUs or inter-chip interfaces (such as Bluetooth I2S audio), flash **both** `bt` and `host`, then run `tools/pico_debug.py monitor both --reset --seconds 15` so both chips boot together in lockstep.
 5. **Log for observability:** Include concise, tagged UART0 boot/init logs (e.g., `[BOOT]`, `[AUDIO]`, `[AMP]`, `[UI]`, `[WEB]`, `[BT]`) when implementing subsystems so autonomous hardware verification over `COM6`/`COM7` is clear and deterministic.
@@ -39,8 +39,9 @@ PlatformIO (`pio`) and its toolchains/packages are installed outside this worksp
 ```powershell
 $PIO = "$env:USERPROFILE\.platformio\penv\Scripts\pio.exe"
 
-# Build individual or both environments
+# Build individual or default environments
 & $PIO run -e esp32-host
+& $PIO run -e esp32-host-n8r2
 & $PIO run -e esp32-bt
 & $PIO run
 
@@ -58,7 +59,7 @@ This PC is connected to the custom preamp board through a **Raspberry Pi Pico Mu
 | COM Port | Debugger VCOM | Purpose |
 | --- | --- | --- |
 | **`COM5`** | VCOM 0 | Pi Pico Debugger **GPIO Control CLI** (`115200 8N1`, `DTR=True`) |
-| **`COM6`** | VCOM 1 | **ESP32-Host** (`esp32-host`) UART0 — debug logs & firmware upload (`115200` monitor / `460800` upload) |
+| **`COM6`** | VCOM 1 | **ESP32-Host** (`esp32-host` / `esp32-host-n8r2`) UART0 — debug logs & firmware upload (`115200` monitor / `460800` upload) |
 | **`COM7`** | VCOM 2 | **ESP32-BT** (`esp32-bt`) UART0 — debug logs & firmware upload (`115200` monitor / `460800` upload) |
 
 ### Debugger GPIO Mapping (`COM5` CLI) & Open-Drain Rules
@@ -94,8 +95,9 @@ $PY = "$env:USERPROFILE\.platformio\penv\Scripts\python.exe"
 # Check debugger GPIO states and UART bridge counters
 & $PY tools\pico_debug.py status
 
-# Build, enter download mode, upload, and reset board (Host or BT)
+# Build, enter download mode, upload, and reset board (Host N16R8, Host N8R2, or BT)
 & $PY tools\pico_debug.py flash host
+& $PY tools\pico_debug.py flash host-n8r2
 & $PY tools\pico_debug.py flash bt
 
 # Upload an already-built binary without rebuilding
@@ -112,6 +114,11 @@ $PY = "$env:USERPROFILE\.platformio\penv\Scripts\python.exe"
 # Put a single chip into UART download mode manually
 & $PY tools\pico_debug.py bootloader host
 & $PY tools\pico_debug.py bootloader bt
+
+# Build, flash, and run PlatformIO Unity hardware unit tests (test_parametric_eq, test_dsp_core, test_hardware_peripherals)
+& $PY tools\pico_debug.py test host --reflash
+& $PY tools\pico_debug.py test bt --reflash
+& $PY tools\pico_debug.py test host -f test_hardware_peripherals --reflash
 ```
 
 ### Manual `COM5` CLI Sequences (Reference)
@@ -137,3 +144,68 @@ If operating `COM5` directly (send `\r\n`-terminated commands with `DTR=True`):
 - **Normal board reset (both chips boot from flash):**
   1. `mode 1 in` and `mode 2 in`
   2. `set 0 0` → wait ~100 ms → `mode 0 in`
+
+## Audio Debug & Autonomous Testing Tools
+
+ESP32-Host includes built-in audio debugging and verification tools so an AI agent can test the entire DSP/EQ/volume/mixer/DAC/USB audio path autonomously over **USB Audio** and **UART0 (`COM6`, `115200 8N1`, `DTR=True`)**.
+
+### 1. Full-Duplex USB Audio Output (Debug Capture)
+
+- `USBAudioStream` runs in full-duplex **`RXTX_MODE` at `48 kHz / 24-bit` stereo** (VID `0x303A`, PID `0x40A2`, product `mason-preamp`), chosen to fit comfortably within ESP32-S3's 1024 B DWC2 hardware FIFO and USB 1.1 Full-Speed 12 Mbps bandwidth while permitting simultaneous playback (RX) and capture (TX) loopback.
+- **What it captures:** The USB capture (IN) endpoint pulls off the **exact same post-MasterVol / post-EQ digital output stream** sent to the TI TAC5242 analog DAC (`I2S_NUM_0` TX), handed off via a 16 KB PSRAM SPSC ring to Core 0, decimated `96 kHz -> 48 kHz` (inline overflow-safe 2:1 stereo averager), packed to 24-bit LE, and written directly to `USBAudioStream` (no TX ASRC; gentle 1-frame slip guard only outside 20%–80% FIFO fill). When no host app is recording, Core 1 incurs zero overhead.
+- **Calibration & Windows capture note:** USB TX capture is always unity-calibrated (OS host speaker volume/mute is applied to USB RX only, never attenuating USB TX). Because `InputMixer` applies a fixed `1/4` (`-12.04 dB`) mix weight to match the external `+12 dB` analog preamp stage, a single `0 dBFS` input at `0 dB` master volume appears at `-12.04 dBFS` on both the DAC and USB capture output; injecting at `pre` or `post` bypasses `InputMixer` and appears directly at the configured dBFS level (scaled by EQ/MasterVol for `pre`). On Windows, open the capture endpoint in **WASAPI Exclusive** (or Raw) mode rather than shared-mode `waveIn`, since Windows may attach microphone noise-suppression / mono APOs (e.g. `VocaEffectPack`) in shared mode.
+
+### 2. UART0 Debug CLI (`COM6`, `115200 8N1`, `DTR=True`)
+
+Send `\n`-terminated commands on `COM6` (always open with `DTR=True`, never hold `COM6` open while flashing). All `vol` and `eq` CLI commands are **volatile** (they do not overwrite saved NVS user settings), and `gen`/`qa` default to **OFF** at boot. Always disable `gen off` and `qa off` when finished testing.
+
+| Command | Purpose & Arguments |
+| --- | --- |
+| `help` | Prints full UART CLI command reference |
+| `status` | Prints pipeline block count, CPU0/1%, free SRAM/PSRAM, amp/jack/codec state, master vol/pan/EQ pre-gain, USB RX & TX diagnostics (`armed`, ASRC fill, overruns/underflows, TX bytes/xfers), S/PDIF lock, FFT stats, Wi-Fi status, and active generator/QA state |
+| `gen` | Prints current generator configuration |
+| `gen off` | Disables signal generator immediately |
+| `gen <type> [freq] [db] [inject] [ch] [freq2] [sweep_ms]` | Enables an `arduino-audio-tools` `SoundGenerator` on Core 1:<br>- `type`: `sine` (`FloatSineGenerator`), `square` (`SquareWaveGenerator`), `saw` (`SawToothGenerator`), `white` (`WhiteNoiseGenerator`), `pink` (`PinkNoiseGenerator`, DC-centered), `ramp` (`TestGenerator`), `dual` (`GeneratorMixer` of 2 `FloatSineGenerator`s), `sweep` (phase-continuous log sweep via `FastIntSineGenerator`), `silence` (`SilenceGenerator`)<br>- `freq`: Hz (`20..40000`, default `1000`; omitted for `white`/`pink`/`ramp`/`silence`)<br>- `db`: peak level in dBFS (`-80..0`, default `-12`)<br>- `inject`: `pre` (before EQ/MasterVol, default), `post` (straight to DAC + USB TX), or `bt` / `ana` / `usb` / `spdif` (before per-input `VolumeStream` & `InputMixer`)<br>- `ch`: `both` (default), `l`, or `r`<br>- `freq2` / `sweep_ms`: secondary frequency (`dual` def `7000 Hz`, `sweep` end def `20000 Hz`) and sweep period (`def 5000 ms`) |
+| `qa` | Prints current `QualityAnalysisStream` config and stats |
+| `qa on [tap] [period_ms]` | Enables Core 0 `QualityAnalysisStream` (`AudioTools/CoreAudio/Analysis/QualityAnalysisStream.h`, 2:1 decimated to `48 kHz` on Core 0 via a 64 KB PSRAM SPSC ring) on `tap` (`out`, `pre`, `bt`, `ana`, `usb`, `spdif`; default `out`) with periodic `[QA]` reporting every `period_ms` (default `1000`, `0` = quiet/manual-only) |
+| `qa off` | Disables `QualityAnalysisStream` (zero Core 1 cost) |
+| `qa stats` / `qa reset` | Prints one-shot `[QA]` stats (`rms`, `floor`, `snr`, `clicks`, `dropouts`, `clips`, `sig`, `ton`, `rdrops`) or resets counters |
+| `qa tonality <on\|off> [buf]` | Toggles built-in `FrequencyDetectorAutoCorrelation` tonality gate (default **OFF** to keep Core 0 CPU low; default `buf=512` when enabled) |
+| `qa thresh <key> <val>` | Tunes QA thresholds (`click`, `silence`, `clip_margin` ratios; `dropout`, `clip` min sample counts) |
+| `meters` | Prints non-destructive live A-weighted L/R peak levels (dBFS) for `BT`, `ANA`, `USB`, `SPDIF`, and `OUT` |
+| `fft [tap]` | Prints 32-bin log FFT magnitudes (dBFS) and peak bin frequency; optional `tap` (`out`/`bt`/`ana`/`usb`/`spdif`) switches the FFT tap first |
+| `vol [db] [pan] [mute\|unmute]` | Live volatile master volume (`-80..0`), pan (`-100..+100`), and mute override (NVS unchanged) |
+| `eq [status\|bypass\|enable\|flat]` | Inspects, bypasses, enables, or flattens the 10-band TPT SVF EQ (NVS unchanged) |
+| `eq band <1-10> <type> <freq> <gain> <q> [on\|off]` | Programs a single EQ band live (`peak`/`lowshelf`/`highshelf`/`lowpass`/`highpass`/`notch`/`allpass`, NVS unchanged) |
+| `amp [status\|reset]` | Prints amplifier FSM status or triggers a 250 ms manual `RESETn` pulse |
+| `tasks [ms]` | Profiles per-task CPU% and stack high-water mark (bytes) over `ms` (default `1000`, range `100..5000`) using FreeRTOS runtime stats |
+
+### 3. Example Autonomous Agent Audio-Path Verification Workflow
+
+```powershell
+# Example: verify EQ notch + QualityAnalysisStream + FFT over COM6 using PlatformIO Python (DTR=True)
+$PY = "$env:USERPROFILE\.platformio\penv\Scripts\python.exe"
+& $PY -c "
+import serial, time
+s = serial.Serial('COM6', 115200, timeout=0.2)
+s.dtr = True
+def cmd(c, wait=0.4):
+    s.write((c + '\n').encode()); time.sleep(wait)
+    print(s.read(s.in_waiting or 1).decode(errors='replace'), end='')
+cmd('vol 0 0 unmute')
+cmd('eq flat')
+cmd('gen sine 1000 -12 pre both')
+cmd('qa on out 0', 0.8)
+cmd('qa stats')
+cmd('fft out')
+cmd('eq band 6 notch 1000 0 2.0 on', 0.4)
+cmd('qa reset', 0.8)
+cmd('qa stats')
+cmd('fft out')
+cmd('gen off')
+cmd('qa off')
+s.close()
+"
+```
+
+To verify analog/USB output waveforms directly on the host PC, open the `mason-preamp` `48 kHz / 24-bit` stereo USB capture device (e.g. via Python `sounddevice` / `pyaudio` / WASAPI) while driving `gen sine`, `gen dual`, `gen pink`, or `gen sweep` over `COM6`, or stream test audio into the `mason-preamp` USB playback device simultaneously for full-duplex loopback analysis.

@@ -2,17 +2,36 @@
 
 #include <stdint.h>
 
+#include <freertos/FreeRTOS.h>
+#include <freertos/semphr.h>
+
+#include "../audio/eq_types.h"
 #include "config.h"
 #include "../hw/board_hw.h"
 
 class AudioEngine;
 class SettingsStore;
+class WebManager;
+
+struct UiLiveTelemetry {
+    int8_t  meterRms[METER_CHANNEL_COUNT];   // 0..7 inputs L/R, 8..9 output L/R (dBFS)
+    int8_t  meterPeak[METER_CHANNEL_COUNT];  // 1 s peak-hold (dBFS)
+    uint8_t cpu0Pct;
+    uint8_t cpu1Pct;
+    uint8_t sramUsedPct;
+    uint8_t psramUsedPct;
+};
 
 class UiManager {
 public:
+    UiManager();
+
     // Initializes TFT_eSPI (ILI9341V), PSRAM full-screen sprite, 32 kHz LEDC backlight PWM,
     // and FT6336G capacitive touch (bb_captouch). Must be called from Core 0.
     bool begin(BoardHw& hw, AudioEngine& audio, SettingsStore& settings);
+
+    // Attaches WebManager so the System screen displays live STA/AP IP status.
+    void setWebManager(WebManager* web) { web_ = web; }
 
     // Launches the Core 0 UI rendering and input polling task.
     bool startTask();
@@ -24,20 +43,12 @@ public:
     uint8_t cpu0Percent() const { return cpu0Pct_; }
     uint8_t cpu1Percent() const { return cpu1Pct_; }
 
+    // Thread-safe copy of live 10-channel meters (instantaneous + 1 s peak) and CPU/RAM %.
+    void readLiveTelemetry(UiLiveTelemetry& out) const;
+
 private:
     static constexpr uint8_t kInputCount = 4;   // BT, Analog, USB, SPDIF
     static constexpr uint8_t kSysHistLen = 60;  // 60 s rolling CPU & SRAM history @ 1 Hz
-
-    enum class EqFilterType : uint8_t {
-        Peak = 0,
-        LowShelf,
-        HighShelf,
-        LowPass,
-        HighPass,
-        Notch,
-        AllPass,
-        Count,
-    };
 
     enum class EqParam : uint8_t {
         Freq = 0,
@@ -89,6 +100,9 @@ private:
     void stepAmpOffDelay(int32_t steps);
     void sampleSystemStats(uint32_t nowMs);
     void adjustActiveEqParam(int32_t steps, bool fineStep);
+    void pushEqToAudioAndSettings();
+    void syncFromExternalState(uint32_t nowMs);
+    void publishLiveTelemetry();
     void triggerAmpResetFeedback(uint32_t nowMs);
     void handleEncoder(int32_t delta, bool pressed);
     void handleTouch(uint32_t nowMs);
@@ -142,6 +156,15 @@ private:
     BoardHw*        hw_                   = nullptr;
     AudioEngine*    audio_                = nullptr;
     SettingsStore*  settings_             = nullptr;
+    WebManager*     web_                  = nullptr;
+
+    mutable StaticSemaphore_t telemMutexBuf_{};
+    mutable SemaphoreHandle_t telemMutex_ = nullptr;
+    UiLiveTelemetry           liveTelemetry_{};
+    uint16_t                  lastSyncedStateRev_   = 0;
+    uint32_t                  lastSyncedResetSeq_   = 0;
+    char                      deviceName_[33]       = "mason-preamp";
+    char                      lastWifiStatusLine_[32] = "IP: WiFi Pending";
 
     bool            spriteReady_          = false;
     bool            touchReady_           = false;
@@ -181,7 +204,7 @@ private:
     bool            sysLiveDirty_         = false;
     bool            fftDirty_             = false;
 
-    // Preview/UI state (wired to DSP/NVS in upcoming phases)
+    // Live UI state synchronized bidirectionally with AudioEngine, SettingsStore (NVS), and WebManager
     float           masterVolDb_          = -20.0f;
     bool            masterMuted_          = false;
     float           inputVolDb_[kInputCount] = {0.0f, 0.0f, 0.0f, 0.0f};
@@ -190,6 +213,9 @@ private:
     bool            eqBypassed_           = false;
     bool            eqFftOverlay_         = true;
     uint8_t         eqSelectedBand_       = 0;    // 0..9
+    bool            eqEnabled_[EQ_BAND_COUNT] = {
+        true, true, true, true, true, true, true, true, true, true
+    };
     EqFilterType    eqType_[EQ_BAND_COUNT] = {
         EqFilterType::LowShelf,
         EqFilterType::Peak, EqFilterType::Peak, EqFilterType::Peak, EqFilterType::Peak,
@@ -261,4 +287,6 @@ private:
     uint32_t        lastTouchUpMs_        = 0;
     uint32_t        lastRenderMs_         = 0;
     uint32_t        lastSlowTickMs_       = 0;
+    uint32_t        lastExtRedrawMs_      = 0;
+    bool            extRedrawPending_     = false;
 };

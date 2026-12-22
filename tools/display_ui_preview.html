@@ -404,11 +404,11 @@ function stepSim(dt) {
       }
     }
     const m = state.meters[i];
-    const dec = 240 * dt;
+    const dec = 180 * dt;
     m.l = tl > m.l ? m.l + (tl - m.l) * 0.55 : Math.max(-80, m.l - dec);
     m.r = tr > m.r ? m.r + (tr - m.r) * 0.55 : Math.max(-80, m.r - dec);
-    m.pl = m.l >= m.pl ? m.l : Math.max(m.l, m.pl - 7 * dt);
-    m.pr = m.r >= m.pr ? m.r : Math.max(m.r, m.pr - 7 * dt);
+    m.pl = m.l >= m.pl ? m.l : Math.max(m.l, m.pl - 18 * dt);
+    m.pr = m.r >= m.pr ? m.r : Math.max(m.r, m.pr - 18 * dt);
   }
 
   for (let b = 0; b < 32; b++) {
@@ -424,8 +424,8 @@ function stepSim(dt) {
       tgt = -92 + (bass + mid + hi + rip) * sc + eqB;
     }
     tgt = Math.max(-100, Math.min(-2, tgt));
-    state.fft[b] = tgt > state.fft[b] ? state.fft[b] + (tgt - state.fft[b]) * 0.45 : Math.max(-100, state.fft[b] - 240 * dt);
-    state.fftPeak[b] = state.fft[b] >= state.fftPeak[b] ? state.fft[b] : Math.max(state.fft[b], state.fftPeak[b] - 24 * dt);
+    state.fft[b] = tgt > state.fft[b] ? state.fft[b] + (tgt - state.fft[b]) * 0.45 : Math.max(-100, state.fft[b] - 180 * dt);
+    state.fftPeak[b] = state.fft[b] >= state.fftPeak[b] ? state.fft[b] : Math.max(state.fft[b], state.fftPeak[b] - 18 * dt);
   }
 
   state.histAccum += dt;
@@ -1028,7 +1028,7 @@ function drawSystem(ctx, canvas, interactive) {
   const blBg   = blEdit ? P.emerald : P.card;
   const blFg   = blEdit ? P.darkText : (blFoc ? P.emerald : P.text);
   fillRR(ctx, 8, 118, 304, 34, 6, blBg, blEdit ? null : (blFoc ? P.emerald : P.border), blFoc ? 1.8 : 1);
-  txt(ctx, blEdit ? 'LCD BACKLIGHT (TURN TO ADJUST)' : 'LCD BACKLIGHT (32 kHz PWM)', 16, 127, 'bold 7.5px ui-monospace, monospace', blFg, 'left');
+  txt(ctx, blEdit ? 'LCD BACKLIGHT (TURN TO ADJUST)' : 'LCD BACKLIGHT', 16, 127, 'bold 7.5px ui-monospace, monospace', blFg, 'left');
   txt(ctx, `${state.backlight}%`, 304, 127, 'bold 9px ui-monospace, monospace', blEdit ? P.darkText : P.emerald, 'right');
   drawHSlider(ctx, 16, 137, 288, 9, state.backlight / 100, blEdit ? P.text : P.emerald, blFoc, blEdit);
   if (interactive) {
