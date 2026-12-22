@@ -38,6 +38,9 @@ public:
     // Immediately initiates a 250 ms RESETn LOW pulse, clears fault lockout, and brings amp ON.
     void triggerManualAmpReset();
 
+    // Forces amplifier safely into RESETn LOW standby during Host OTA SPI-flash writes.
+    void setOtaAmpHold(bool hold);
+
     // Monotonic counter incremented on every manual amp reset (allows LCD flash on Web UI resets).
     uint32_t manualResetSeq() const { return manualResetSeq_.load(std::memory_order_acquire); }
 
@@ -98,6 +101,7 @@ private:
     bool        audioOnTimerActive_   = false;
     uint32_t    audioDetectedSinceMs_ = 0;
     uint32_t    lastAudioDetectedMs_  = 0;
+    bool        otaAmpHold_           = false;
 
     // Encoder state
     int64_t     lastDetentCount_      = 0;

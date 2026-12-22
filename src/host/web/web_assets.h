@@ -260,6 +260,16 @@ canvas.spark{width:100%;height:68px;background:var(--bg);border:1px solid var(--
 .step-row strong{font-size:14px;font-family:ui-monospace,monospace}
 .spark-grid{display:grid;grid-template-columns:1fr 1fr;gap:10px}
 @media(max-width:520px){.spark-grid{grid-template-columns:1fr}}
+.ota-row{display:flex;flex-direction:column;gap:5px;background:var(--bg);border:1px solid var(--brd);border-radius:7px;padding:8px}
+.ota-lbl{font-size:11px;font-weight:700;color:var(--tx);display:flex;justify-content:space-between;align-items:center}
+.ota-lbl small{font-weight:500;color:var(--mu);font-family:ui-monospace,monospace}
+input[type=file].file-inp{flex:1;min-width:0;font-size:11px;color:var(--mu);background:var(--hdr);border:1px solid var(--brd);border-radius:6px;padding:4px 6px}
+input[type=file].file-inp::file-selector-button{background:var(--trk);color:var(--tx);border:1px solid var(--brd);border-radius:5px;padding:3px 8px;margin-right:8px;cursor:pointer;font-size:11px;font-weight:600}
+.ota-status-box{display:flex;flex-direction:column;gap:5px;background:var(--bg);border:1px solid var(--brd);border-radius:7px;padding:8px}
+.ota-prog-track{width:100%;height:7px;background:var(--trk);border:1px solid var(--brd);border-radius:4px;overflow:hidden}
+.ota-prog-fill{height:100%;width:0%;background:var(--em);transition:width 120ms linear}
+.ota-prog-fill.cy{background:var(--cy)}
+.ota-prog-fill.err{background:var(--rd)}
 </style>
 </head>
 <body>
@@ -343,7 +353,7 @@ canvas.spark{width:100%;height:68px;background:var(--bg);border:1px solid var(--
   <!-- Parametric EQ (underneath Spectrum Analyzer) -->
   <section class="card col-12">
     <div class="card-hdr">
-      <span class="card-title">10-Band Parametric EQ</span>
+      <span class="card-title">Parametric EQ</span>
       <div class="btn-group">
         <span class="pill mu mono" id="eqPreGain">PRE-GAIN: -0.0 dB</span>
         <button id="btnEqFft" class="blue">FFT ON</button>
@@ -427,6 +437,36 @@ canvas.spark{width:100%;height:68px;background:var(--bg);border:1px solid var(--
         <input type="range" class="pan-range" id="slBl" min="5" max="100" step="1" value="50">
       </div>
     </div>
+    <div class="subbox">
+      <div class="kv"><span>Amplifier Name (Web UI, LCD, mDNS, USB &amp; Bluetooth)</span><strong id="devNameHint">mason-preamp.local</strong></div>
+      <div class="pan-row">
+        <input type="text" id="inpDevName" maxlength="32" placeholder="mason-preamp" style="flex:1">
+        <button id="btnSaveName" style="border-color:var(--em);padding:6px 12px">Save Name</button>
+      </div>
+    </div>
+    <div class="subbox">
+      <div class="kv"><span>Firmware Update</span></div>
+      <div class="ctrl-grid">
+        <div class="ota-row">
+          <div class="ota-lbl"><span>ESP32-Host Firmware</span><small id="otaHostMeta">--</small></div>
+          <div class="pan-row">
+            <input type="file" id="fileHostFw" accept=".bin" class="file-inp">
+            <button id="btnOtaHost" style="border-color:var(--em);white-space:nowrap">Upload Host</button>
+          </div>
+        </div>
+        <div class="ota-row">
+          <div class="ota-lbl"><span>ESP32-BT Firmware</span><small id="otaBtMeta">--</small></div>
+          <div class="pan-row">
+            <input type="file" id="fileBtFw" accept=".bin" class="file-inp">
+            <button id="btnOtaBt" style="border-color:var(--cy);white-space:nowrap">Upload BT</button>
+          </div>
+        </div>
+      </div>
+      <div class="ota-status-box">
+        <div class="kv"><span>Firmware Update Status</span><strong id="otaStatusTxt">Ready</strong></div>
+        <div class="ota-prog-track"><div class="ota-prog-fill" id="otaProgFill"></div></div>
+      </div>
+    </div>
   </section>
 
   <!-- System Monitor (underneath Control / Status) -->
@@ -450,13 +490,6 @@ canvas.spark{width:100%;height:68px;background:var(--bg);border:1px solid var(--
       <div class="sig"><span>PSRAM Free / Total</span><b id="stPsram">--</b></div>
       <div class="sig"><span>USB Audio</span><b id="stUsb">IDLE</b></div>
       <div class="sig"><span>S/PDIF Lock</span><b id="stSpdif">UNLOCK</b></div>
-    </div>
-    <div class="subbox">
-      <div class="kv"><span>Amplifier Name (Web UI, LCD &amp; mDNS)</span><strong id="devNameHint">mason-preamp.local</strong></div>
-      <div class="pan-row">
-        <input type="text" id="inpDevName" maxlength="32" placeholder="mason-preamp" style="flex:1">
-        <button id="btnSaveName" style="border-color:var(--em);padding:6px 12px">Save Name</button>
-      </div>
     </div>
   </section>
 </main>
@@ -723,12 +756,103 @@ $('btnResetAll').onclick=()=>{
   const b=$('btnResetAll'); b.classList.add('flash'); b.textContent='SETTINGS RESET';
   setTimeout(()=>{b.classList.remove('flash');b.textContent='Reset All Settings';},1200);
 };
+let otaUploading=false;
+function setOtaUi(state,pct,msg,target){
+  const txt=$('otaStatusTxt'), fill=$('otaProgFill');
+  if(!txt||!fill)return;
+  txt.textContent=msg||'Ready';
+  const p=Math.max(0,Math.min(100,Number(pct||0)));
+  fill.style.width=p+'%';
+  if(state==='error'){
+    txt.style.color='var(--rd)';
+    fill.className='ota-prog-fill err';
+  }else if(state==='success'){
+    txt.style.color='var(--em)';
+    fill.className='ota-prog-fill';
+  }else if(state==='busy'){
+    txt.style.color=(target==='bt'||target==='device_name')?'var(--cy)':'var(--am)';
+    fill.className='ota-prog-fill'+((target==='bt'||target==='device_name')?' cy':'');
+  }else{
+    txt.style.color='var(--mu)';
+    fill.className='ota-prog-fill';
+  }
+}
+function renderOtaState(o){
+  if(!o)return;
+  const hMeta=(o.hostVersion||'--')+(o.hostVariant?' ('+o.hostVariant+')':'');
+  const bMeta=o.btVersion||'--';
+  $('otaHostMeta').textContent=hMeta;
+  $('otaBtMeta').textContent=bMeta;
+  if(!otaUploading){
+    setOtaUi(o.state,o.progress,o.message,o.target);
+    const busy=(o.state==='busy')||!!o.reboot;
+    $('btnOtaHost').disabled=busy;
+    $('btnOtaBt').disabled=busy;
+    $('btnSaveName').disabled=busy;
+  }
+}
+function uploadFirmware(target){
+  if(otaUploading)return;
+  const inp=$(target==='host'?'fileHostFw':'fileBtFw');
+  const file=inp&&inp.files&&inp.files[0];
+  if(!file){setOtaUi('error',0,'Select a .bin firmware file first',target);return;}
+  if(!file.name.toLowerCase().endsWith('.bin')){setOtaUi('error',0,'File must be a compiled .bin image',target);return;}
+  const promptTxt=target==='host'
+    ? ('Upload "'+file.name+'" ('+Math.round(file.size/1024)+' KB) to ESP32-Host?\n\nThe amplifier will safely mute during flashing and ESP32-Host will reboot automatically.')
+    : ('Upload "'+file.name+'" ('+Math.round(file.size/1024)+' KB) to ESP32-BT?\n\nESP32-BT will reboot into firmware update mode and transfer over the BT serial bus.');
+  if(!confirm(promptTxt))return;
+
+  otaUploading=true;
+  $('btnOtaHost').disabled=true;
+  $('btnOtaBt').disabled=true;
+  $('btnSaveName').disabled=true;
+  setOtaUi('busy',1,(target==='bt'?'Rebooting ESP32-BT & starting transfer...':'Validating & flashing ESP32-Host...'),target);
+
+  const xhr=new XMLHttpRequest();
+  xhr.open('POST',target==='host'?'/api/ota/host':'/api/ota/bt',true);
+  xhr.setRequestHeader('Content-Type','application/octet-stream');
+  xhr.timeout=120000;
+  xhr.upload.onprogress=e=>{
+    if(!e.lengthComputable)return;
+    const pct=Math.min(99,Math.round((e.loaded/e.total)*100));
+    const lbl=target==='host'?'Flashing ESP32-Host':'Flashing ESP32-BT';
+    setOtaUi('busy',pct,lbl+': '+pct+'% ('+Math.round(e.loaded/1024)+' / '+Math.round(e.total/1024)+' KB)',target);
+  };
+  const finish=(ok,msg,reboot)=>{
+    otaUploading=false;
+    $('btnOtaHost').disabled=false;
+    $('btnOtaBt').disabled=false;
+    $('btnSaveName').disabled=false;
+    setOtaUi(ok?'success':'error',ok?100:0,msg,target);
+    if(ok&&reboot){
+      setTimeout(()=>setOtaUi('busy',100,'Waiting for ESP32-Host to reconnect...',target),1500);
+    }
+  };
+  xhr.onload=()=>{
+    let d=null;
+    try{d=JSON.parse(xhr.responseText||'{}');}catch(_){}
+    if(xhr.status>=200&&xhr.status<300&&d&&d.ok){
+      if(d.ota)renderOtaState(d.ota);
+      finish(true,d.message||'Firmware update complete!',!!d.reboot);
+    }else{
+      if(d&&d.ota)renderOtaState(d.ota);
+      finish(false,(d&&d.message)||('Update failed (HTTP '+xhr.status+')'),false);
+    }
+  };
+  xhr.onerror=()=>finish(false,'Network error during firmware upload',false);
+  xhr.ontimeout=()=>finish(false,'Firmware upload timed out',false);
+  xhr.send(file);
+}
+$('btnOtaHost').onclick=()=>uploadFirmware('host');
+$('btnOtaBt').onclick=()=>uploadFirmware('bt');
+
 function saveDevName(){
   const raw=($('inpDevName').value||'').trim();
   if(!raw)return;
   wsSend({cmd:'device_name',name:raw});
-  const b=$('btnSaveName'); b.classList.add('flash'); b.textContent='SAVED';
-  setTimeout(()=>{b.classList.remove('flash');b.textContent='Save Name';},1100);
+  setOtaUi('busy',25,'Updating device name to "'+raw+'"...','device_name');
+  const b=$('btnSaveName'); b.classList.add('flash'); b.textContent='SAVING...';
+  setTimeout(()=>{b.classList.remove('flash');b.textContent='Save Name';},1500);
 }
 $('btnSaveName').onclick=saveDevName;
 $('inpDevName').addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();saveDevName();}});
@@ -1086,6 +1210,8 @@ function applyStateJson(d){
   if(adLbl){adLbl.textContent=st.audioDetected?'ACTIVE':'IDLE'; adLbl.className='tag'+(st.audioDetected?' live':'');}
   $('stAudio').textContent=st.audioDetected?('ACTIVE (0x'+st.audioSrcMask.toString(16).toUpperCase()+')'):'NONE';
   $('stAudio').style.color=st.audioDetected?'var(--em)':'var(--mu)';
+
+  if(d.ota)renderOtaState(d.ota);
 
   renderMaster(); renderMixerValues(); renderFftButtons(); renderEqControls(); drawEqCanvas();
 }

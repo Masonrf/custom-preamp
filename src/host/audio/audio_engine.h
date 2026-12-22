@@ -50,13 +50,22 @@ public:
     //   - Per-input VolumeStream -> InputMixer<int32_t> -> EQ Auto Pre-Gain VolumeStream
     //     -> 10-Band Cytomic TPT SVF EQ (ModifyingStream) -> Master Vol/Pan VolumeStream -> Codec DAC + USB TX
     // Primes the DAC with silence so clocks are active before amplifier startup.
-    bool begin();
+    // usbProductName sets the USB Audio device name (and derives a deterministic USB serial
+    // so host OSes refresh the displayed name when the Amplifier Name changes).
+    bool begin(const char* usbProductName = DEFAULT_DEVICE_NAME);
 
     // Launches the real-time Core 1 4-input mixer, EQ & audio detection task plus Core 0 I/O tasks.
     bool startTask();
 
     // Attaches optional Core 1 debug hooks (audio-tools SoundGenerators & QualityAnalysisStream tap).
     void setDebug(AudioDebug* debug);
+
+    // Core 0 OTA bus handoff & safety pause helpers (synchronized with Core 1 audio_rt):
+    //   - suspendBtI2s / resumeBtI2s: releases I2S_NUM_1 (GPIO 16/17/18) for BT UART OTA & restores it after.
+    //   - suspendAudioForHostOta: pauses Core 1 I2S/DSP loop during Host SPI-flash writes.
+    bool suspendBtI2s();
+    bool resumeBtI2s();
+    void suspendAudioForHostOta(bool suspend);
 
     // Thread-safe Core 0 setters (lock-free Core 1 handoff) for mixer, EQ, master vol/pan & FFT tap.
     void setAnalogJackConnected(bool connected);

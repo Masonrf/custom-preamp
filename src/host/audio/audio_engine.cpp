@@ -4,6 +4,7 @@
 #include <Arduino.h>
 #include <atomic>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <driver/rtc_io.h>
 #include <esp_heap_caps.h>
@@ -19,6 +20,7 @@
 #include "AudioTools/Communication/USB/USBAudioStream.h"
 
 #include "a_weighting.h"
+#include "bt_ota_protocol.h"
 #include "config.h"
 #include "parametric_eq.h"
 #include "pins_host.h"
@@ -177,6 +179,10 @@ I2SStream      g_btI2s;      // I2S_NUM_1: ESP32-BT RX_MODE leader
 USBAudioStream g_usbStream;  // audio-tools v1.3.0 USBAudioStream (USBAudioDeviceESP32)
 SPDIFInput     g_spdifIn;    // RMT RX on GPIO 3 (SPDIFInputESP32)
 
+// Static USB identity strings (must remain valid for the lifetime of TinyUSB)
+char g_usbProductName[33] = "mason-preamp";
+char g_usbSerialStr[16]   = "PA-00000001";
+
 // Lock-free SPSC Cubic Hermite ASRC for USB RX (48 kHz -> 96 kHz + ppm drift in one pass, internal SRAM ring)
 StereoAsrc g_usbAsrc;
 
@@ -232,7 +238,11 @@ std::atomic<uint32_t>  g_meterRingHead{0};
 std::atomic<uint32_t>  g_meterRingTail{0};
 TaskHandle_t           g_meterTaskHandle = nullptr;
 
-// Cross-core USB & S/PDIF coordination
+// Cross-core USB, S/PDIF & OTA pause coordination
+std::atomic<bool>     g_btI2sPauseReq{false};
+std::atomic<bool>     g_btI2sPaused{false};
+std::atomic<bool>     g_hostOtaPauseReq{false};
+std::atomic<bool>     g_hostOtaPaused{false};
 std::atomic<bool>     g_usbReady{false};
 std::atomic<bool>     g_usbFeedActive{false};
 std::atomic<uint32_t> g_usbPendingRate{kUsbSampleRate};
@@ -834,6 +844,19 @@ void audioRealtimeTask(void* /*param*/) {
     }
 
     for (;;) {
+        // -1. Pause Core 1 real-time loop safely during Host OTA SPI-flash writes
+        if (g_hostOtaPauseReq.load(std::memory_order_acquire)) {
+            g_hostOtaPaused.store(true, std::memory_order_release);
+            vTaskDelay(pdMS_TO_TICKS(10));
+            continue;
+        }
+        if (g_hostOtaPaused.exchange(false, std::memory_order_acq_rel)) {
+            std::memset(g_outBuf, 0, kBlockBytes);
+            for (int i = 0; i < 2; ++i) {
+                g_codecI2s.write(reinterpret_cast<const uint8_t*>(g_outBuf), kBlockBytes);
+            }
+        }
+
         // 0. Service pending async ASRC resets once Core 0 feed tasks are paused
         if (g_usbResetRequested.load(std::memory_order_acquire) &&
             g_usbFeedPaused.load(std::memory_order_acquire)) {
@@ -860,13 +883,19 @@ void audioRealtimeTask(void* /*param*/) {
         const size_t frameCount = anaBytes / (sizeof(int32_t) * AUDIO_CHANNELS);
         const size_t blockBytes = frameCount * sizeof(int32_t) * AUDIO_CHANNELS;
 
-        // 2. Read Bluetooth I2S (I2S_NUM_1, leader RX; bounded 5 ms wait)
-        size_t btBytes = g_btI2s.readBytes(
-            reinterpret_cast<uint8_t*>(g_inputBufs[0]),
-            blockBytes);
-        btBytes &= ~static_cast<size_t>(7u);  // Keep 8-byte stereo int32 frame alignment
-        if (btBytes < blockBytes) {
-            std::memset(reinterpret_cast<uint8_t*>(g_inputBufs[0]) + btBytes, 0, blockBytes - btBytes);
+        // 2. Read Bluetooth I2S (I2S_NUM_1, leader RX; bounded 5 ms wait), or silence while BT OTA owns GPIO 16/17/18
+        if (g_btI2sPauseReq.load(std::memory_order_acquire)) {
+            g_btI2sPaused.store(true, std::memory_order_release);
+            std::memset(g_inputBufs[0], 0, blockBytes);
+        } else {
+            g_btI2sPaused.store(false, std::memory_order_release);
+            size_t btBytes = g_btI2s.readBytes(
+                reinterpret_cast<uint8_t*>(g_inputBufs[0]),
+                blockBytes);
+            btBytes &= ~static_cast<size_t>(7u);  // Keep 8-byte stereo int32 frame alignment
+            if (btBytes < blockBytes) {
+                std::memset(reinterpret_cast<uint8_t*>(g_inputBufs[0]) + btBytes, 0, blockBytes - btBytes);
+            }
         }
 
         // Gated by hardware analog jack detect: muted when jack is unplugged.
@@ -1034,10 +1063,46 @@ void audioRealtimeTask(void* /*param*/) {
     }
 }
 
+bool initBtI2sPort() {
+    auto btCfg = g_btI2s.defaultConfig(RX_MODE);
+    btCfg.port_no         = 1;
+    btCfg.is_master       = true;
+    btCfg.i2s_format      = I2S_STD_FORMAT;
+    btCfg.sample_rate     = AUDIO_SAMPLE_RATE;
+    btCfg.bits_per_sample = AUDIO_BITS_PER_SAMPLE;
+    btCfg.channels        = AUDIO_CHANNELS;
+    btCfg.pin_bck         = PIN_BT_I2S_BCLK;
+    btCfg.pin_ws          = PIN_BT_I2S_WCLK;
+    btCfg.pin_data        = -1;  // GPIO 8 is used as BT OTA mode trigger output, not I2S TX
+    btCfg.pin_data_rx     = PIN_BT_I2S_DIN;
+    btCfg.pin_mck         = -1;
+    btCfg.buffer_count    = 4;
+    btCfg.buffer_size     = kBlockFrames;  // 256 frames per DMA descriptor (<= 511 max)
+    btCfg.auto_clear      = true;
+    btCfg.use_apll        = false;
+
+    const bool btOk = g_btI2s.begin(btCfg);
+    if (btOk) {
+        static_cast<I2SDriverESP32V1*>(g_btI2s.driver())->setWaitTimeReadMs(5);
+    }
+    return btOk;
+}
+
 }  // namespace
 
-bool AudioEngine::begin() {
+bool AudioEngine::begin(const char* usbProductName) {
     AudioToolsLogger.begin(Serial, AudioToolsLogLevel::Warning);
+
+    if (usbProductName != nullptr && usbProductName[0] != '\0') {
+        std::strncpy(g_usbProductName, usbProductName, sizeof(g_usbProductName) - 1u);
+        g_usbProductName[sizeof(g_usbProductName) - 1u] = '\0';
+    } else {
+        std::strncpy(g_usbProductName, DEFAULT_DEVICE_NAME, sizeof(g_usbProductName) - 1u);
+        g_usbProductName[sizeof(g_usbProductName) - 1u] = '\0';
+    }
+    const uint32_t nameHash = bt_ota::crc32Update(
+        0u, reinterpret_cast<const uint8_t*>(g_usbProductName), std::strlen(g_usbProductName));
+    snprintf(g_usbSerialStr, sizeof(g_usbSerialStr), "PA-%08lX", static_cast<unsigned long>(nameHash));
 
     {
         Core0CtrlLock lock;
@@ -1102,28 +1167,8 @@ bool AudioEngine::begin() {
     }
 
     // 2. I2S_NUM_1: Bluetooth I2S in RX_MODE leader configuration
-    // NOTE: GPIO 8 (PIN_BT_I2S_DOUT) is intentionally unused and kept driven LOW.
-    auto btCfg = g_btI2s.defaultConfig(RX_MODE);
-    btCfg.port_no         = 1;
-    btCfg.is_master       = true;
-    btCfg.i2s_format      = I2S_STD_FORMAT;
-    btCfg.sample_rate     = AUDIO_SAMPLE_RATE;
-    btCfg.bits_per_sample = AUDIO_BITS_PER_SAMPLE;
-    btCfg.channels        = AUDIO_CHANNELS;
-    btCfg.pin_bck         = PIN_BT_I2S_BCLK;
-    btCfg.pin_ws          = PIN_BT_I2S_WCLK;
-    btCfg.pin_data        = -1;  // Unused TX pin
-    btCfg.pin_data_rx     = PIN_BT_I2S_DIN;
-    btCfg.pin_mck         = -1;
-    btCfg.buffer_count    = 4;
-    btCfg.buffer_size     = kBlockFrames;  // 256 frames per DMA descriptor (<= 511 max)
-    btCfg.auto_clear      = true;
-    btCfg.use_apll        = false;
-
-    const bool btOk = g_btI2s.begin(btCfg);
-    if (btOk) {
-        static_cast<I2SDriverESP32V1*>(g_btI2s.driver())->setWaitTimeReadMs(5);
-    }
+    // NOTE: GPIO 8 (PIN_BT_I2S_DOUT) is driven LOW during normal audio and raised HIGH to trigger BT OTA mode.
+    const bool btOk = initBtI2sPort();
     Serial.printf("[AUDIO] BT I2S1 (RX leader) init: %s (%lu Hz, %u-bit, BCLK=%d WCLK=%d DIN=%d)\n",
                   btOk ? "OK" : "FAILED",
                   static_cast<unsigned long>(AUDIO_SAMPLE_RATE),
@@ -1168,7 +1213,8 @@ bool AudioEngine::begin() {
             usbCfg.volume_active             = false;
             usbCfg.vid                       = 0x303Au;
             usbCfg.pid                       = 0x40A2u;  // Bumped for full-duplex RX+TX descriptor re-enumeration
-            usbCfg.product                   = DEFAULT_DEVICE_NAME;
+            usbCfg.product                   = g_usbProductName;
+            usbCfg.serial                    = g_usbSerialStr;
             usbCfg.manufacturer              = "Preamp ESP32";
             usbCfg.self_powered              = true;
             usbCfg.begin_usb                 = true;
@@ -1185,9 +1231,10 @@ bool AudioEngine::begin() {
     const bool usbStreamOk = usbInitCtx.ok;
     const bool usbOk       = usbAsrcOk && usbStreamOk;
     g_usbReady.store(usbOk, std::memory_order_release);
-    Serial.printf("[USB] USBAudioStream RXTX + Cubic-Hermite RX ASRC init: %s (product='%s', %lu Hz/%u-bit full-duplex, usbFifo=%zu B SRAM, rxAsrc=%zu frm, tx=direct)\n",
+    Serial.printf("[USB] USBAudioStream RXTX + Cubic-Hermite RX ASRC init: %s (product='%s', serial='%s', %lu Hz/%u-bit full-duplex, usbFifo=%zu B SRAM, rxAsrc=%zu frm, tx=direct)\n",
                   usbOk ? "OK" : "FAILED",
-                  DEFAULT_DEVICE_NAME,
+                  g_usbProductName,
+                  g_usbSerialStr,
                   static_cast<unsigned long>(kUsbSampleRate),
                   static_cast<unsigned>(kUsbBitsPerSample),
                   kUsbTxFifoBytes,
@@ -1487,4 +1534,40 @@ UsbDiagStats AudioEngine::usbDiagStats() const {
         d.txArmed     = dev.isTxXferArmed();
     }
     return d;
+}
+
+bool AudioEngine::suspendBtI2s() {
+    g_btI2sPauseReq.store(true, std::memory_order_release);
+    const uint32_t startMs = millis();
+    while (!g_btI2sPaused.load(std::memory_order_acquire) &&
+           !g_hostOtaPaused.load(std::memory_order_acquire) &&
+           (millis() - startMs) < 250u) {
+        vTaskDelay(pdMS_TO_TICKS(2));
+    }
+    g_btI2s.end();
+    Serial.println("[AUDIO] BT I2S1 suspended for inter-chip OTA/maintenance bus");
+    return true;
+}
+
+bool AudioEngine::resumeBtI2s() {
+    const bool ok = initBtI2sPort();
+    if (ok) {
+        g_btI2sPauseReq.store(false, std::memory_order_release);
+    }
+    Serial.printf("[AUDIO] BT I2S1 resumed: %s\n", ok ? "OK" : "FAILED");
+    return ok;
+}
+
+void AudioEngine::suspendAudioForHostOta(bool suspend) {
+    if (suspend) {
+        g_hostOtaPauseReq.store(true, std::memory_order_release);
+        const uint32_t startMs = millis();
+        while (!g_hostOtaPaused.load(std::memory_order_acquire) && (millis() - startMs) < 250u) {
+            vTaskDelay(pdMS_TO_TICKS(2));
+        }
+        Serial.println("[AUDIO] Core 1 audio loop paused for Host OTA flash write");
+    } else {
+        g_hostOtaPauseReq.store(false, std::memory_order_release);
+        Serial.println("[AUDIO] Core 1 audio loop resumed");
+    }
 }

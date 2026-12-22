@@ -13,6 +13,7 @@
 
 #include "../audio/audio_engine.h"
 #include "../hw/board_hw.h"
+#include "../hw/ota_manager.h"
 #include "../hw/settings_store.h"
 #include "../ui/ui_manager.h"
 #include "config.h"
@@ -243,6 +244,44 @@ esp_err_t handleHttpNotFound(httpd_req_t* req, httpd_err_code_t /*err*/) {
     return ESP_OK;
 }
 
+const char* otaStateStr(OtaState s) {
+    switch (s) {
+        case OtaState::Idle:    return "idle";
+        case OtaState::Busy:    return "busy";
+        case OtaState::Success: return "success";
+        case OtaState::Error:   return "error";
+        default:                return "idle";
+    }
+}
+
+const char* otaTargetStr(OtaTarget t) {
+    switch (t) {
+        case OtaTarget::Host:       return "host";
+        case OtaTarget::Bt:         return "bt";
+        case OtaTarget::DeviceName: return "device_name";
+        case OtaTarget::None:
+        default:                    return "none";
+    }
+}
+
+cJSON* buildOtaStatusJsonObj(const OtaStatusSnapshot& s) {
+    cJSON* o = cJSON_CreateObject();
+    if (o == nullptr) return nullptr;
+    cJSON_AddStringToObject(o, "state", otaStateStr(s.state));
+    cJSON_AddStringToObject(o, "target", otaTargetStr(s.target));
+    cJSON_AddNumberToObject(o, "progress", static_cast<double>(s.progressPct));
+    cJSON_AddNumberToObject(o, "bytesDone", static_cast<double>(s.bytesDone));
+    cJSON_AddNumberToObject(o, "bytesTotal", static_cast<double>(s.bytesTotal));
+    cJSON_AddStringToObject(o, "message", s.message);
+    cJSON_AddStringToObject(o, "hostVariant", s.hostVariant);
+    cJSON_AddStringToObject(o, "hostVersion", s.hostVersion);
+    cJSON_AddStringToObject(o, "btVersion", s.btVersion);
+    cJSON_AddStringToObject(o, "btName", s.btName);
+    cJSON_AddBoolToObject(o, "btSynced", s.btSynced);
+    cJSON_AddBoolToObject(o, "reboot", s.rebootPending);
+    return o;
+}
+
 }  // namespace
 
 // ---------------------------------------------------------------------------
@@ -252,11 +291,12 @@ WebManager::WebManager() {
     strMutex_ = xSemaphoreCreateMutexStatic(&strMutexBuf_);
 }
 
-bool WebManager::begin(BoardHw& hw, AudioEngine& audio, SettingsStore& settings, UiManager& ui) {
-    hw_       = &hw;
-    audio_    = &audio;
-    settings_ = &settings;
-    ui_       = &ui;
+bool WebManager::begin(BoardHw& hw, AudioEngine& audio, SettingsStore& settings, UiManager& ui, OtaManager& ota) {
+    hw_        = &hw;
+    audio_     = &audio;
+    settings_  = &settings;
+    ui_        = &ui;
+    ota_       = &ota;
     g_instance = this;
     if (g_wsStateBuf == nullptr) {
         g_wsStateBuf = allocPsramCharBuf(kStateJsonBufSize);
@@ -268,14 +308,24 @@ bool WebManager::begin(BoardHw& hw, AudioEngine& audio, SettingsStore& settings,
     return true;
 }
 
+void WebManager::requestDeviceNameApply(const char* name, bool rebootHostForUsb) {
+    if (name == nullptr || name[0] == '\0') return;
+    if (strMutex_ != nullptr) xSemaphoreTake(strMutex_, portMAX_DELAY);
+    std::strncpy(pendingBtName_, name, sizeof(pendingBtName_) - 1u);
+    pendingBtName_[sizeof(pendingBtName_) - 1u] = '\0';
+    if (strMutex_ != nullptr) xSemaphoreGive(strMutex_);
+    btNameRebootHost_.store(rebootHostForUsb, std::memory_order_release);
+    btNameSyncReq_.store(true, std::memory_order_release);
+}
+
 bool WebManager::startTask() {
-    if (hw_ == nullptr || audio_ == nullptr || settings_ == nullptr || ui_ == nullptr) {
+    if (hw_ == nullptr || audio_ == nullptr || settings_ == nullptr || ui_ == nullptr || ota_ == nullptr) {
         return false;
     }
     BaseType_t ok = xTaskCreatePinnedToCore(
         webTaskTrampoline,
         "web_core0",
-        4608,
+        5120,
         this,
         2,
         nullptr,
@@ -374,6 +424,13 @@ size_t WebManager::serializeStateJson(char* outBuf, size_t outSize) {
     cJSON_AddNumberToObject(root, "backlight", static_cast<double>(cfg.backlightPct));
     cJSON_AddNumberToObject(root, "ampOnDelayMs", static_cast<double>(cfg.ampOnDelayMs));
     cJSON_AddNumberToObject(root, "ampOffDelaySec", static_cast<double>(cfg.ampOffDelaySec));
+
+    if (ota_ != nullptr) {
+        cJSON* otaObj = buildOtaStatusJsonObj(ota_->status());
+        if (otaObj != nullptr) {
+            cJSON_AddItemToObject(root, "ota", otaObj);
+        }
+    }
 
     cJSON* eq = cJSON_AddObjectToObject(root, "eq");
     cJSON_AddBoolToObject(eq, "bypass", cfg.eq.bypassed);
@@ -566,26 +623,14 @@ void WebManager::handleWsCommandText(const char* jsonText, bool& sendStateToCall
                 if (mdnsOk) {
                     MDNS.addService("http", "tcp", HTTP_SERVER_PORT);
                 }
-                Serial.printf("[WEB] Amplifier name updated to '%s' (mDNS=%s, http://%s.local)\n",
+                Serial.printf("[WEB] Device name updated to '%s' (mDNS=%s, http://%s.local)\n",
                               updated.deviceName,
                               mdnsOk ? "OK" : "FAIL",
                               updated.deviceName);
             }
+            requestDeviceNameApply(updated.deviceName, true);
             scheduleStateBroadcast();
         }
-    } else if (std::strcmp(cmd, "reset_all") == 0) {
-        settings_->resetUserSettingsToDefaults();
-        const UserSettings def = settings_->get();
-        audio_->setMasterVolume(def.masterVolDb, def.masterPan, def.masterMuted);
-        for (uint8_t i = 0; i < AUDIO_INPUT_COUNT; ++i) {
-            audio_->setInputMix(i, def.inputVolDb[i], def.inputPan[i], def.inputMuted[i]);
-        }
-        audio_->setEqConfig(def.eq);
-        audio_->setFftSource(def.fftSource);
-        hw_->setAmpOnDelayMs(def.ampOnDelayMs);
-        hw_->setAmpOffDelaySec(def.ampOffDelaySec);
-        scheduleStateBroadcast();
-        Serial.println("[WEB] Reset all user settings to factory defaults");
     } else if (std::strcmp(cmd, "reset_all") == 0) {
         settings_->resetUserSettingsToDefaults();
         const UserSettings def = settings_->get();
@@ -610,14 +655,16 @@ bool WebManager::startHttpServer() {
     httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
     cfg.server_port         = HTTP_SERVER_PORT;
     cfg.max_open_sockets    = HTTP_MAX_OPEN_SOCKETS;
-    cfg.max_uri_handlers    = 8;
-    cfg.stack_size          = 4096;
-    cfg.core_id             = 0;  // Core 0 httpd task (keeps Core 1 100% real-time audio)
+    cfg.max_uri_handlers    = 12;
+    cfg.stack_size          = 6144;  // Internal SRAM stack (safe for esp_ota_* flash writes)
+    cfg.core_id             = 0;     // Core 0 httpd task (keeps Core 1 100% real-time audio)
     cfg.lru_purge_enable    = true;
     cfg.keep_alive_enable   = true;
     cfg.keep_alive_idle     = 10;
     cfg.keep_alive_interval = 5;
     cfg.keep_alive_count    = 3;
+    cfg.recv_wait_timeout   = 15;
+    cfg.send_wait_timeout   = 15;
 
     const esp_err_t rc = httpd_start(&g_httpd, &cfg);
     if (rc != ESP_OK || g_httpd == nullptr) {
@@ -699,9 +746,13 @@ bool WebManager::startHttpServer() {
                 return httpd_resp_send(req, "{\"ok\":false,\"error\":\"SSID is required\"}", HTTPD_RESP_USE_STRLEN);
             }
 
+            const UserSettings prev = self->settings_->get();
             self->settings_->setWifiCredentials(ssid, pass, name);
             const UserSettings updated = self->settings_->get();
             cJSON_Delete(root);
+            if (std::strcmp(prev.deviceName, updated.deviceName) != 0) {
+                self->requestDeviceNameApply(updated.deviceName, true);
+            }
 
             cJSON* resp = cJSON_CreateObject();
             cJSON_AddBoolToObject(resp, "ok", true);
@@ -776,10 +827,115 @@ bool WebManager::startHttpServer() {
         .supported_subprotocol    = nullptr,
     };
 
+    const httpd_uri_t uriOtaStatus = {
+        .uri    = "/api/ota/status",
+        .method = HTTP_GET,
+        .handler = [](httpd_req_t* req) -> esp_err_t {
+            auto* self = static_cast<WebManager*>(req->user_ctx);
+            cJSON* obj = buildOtaStatusJsonObj(self->ota_->status());
+            char buf[512];
+            const bool ok = (obj != nullptr) && cJSON_PrintPreallocated(obj, buf, sizeof(buf), false);
+            if (obj != nullptr) cJSON_Delete(obj);
+            httpd_resp_set_type(req, "application/json");
+            httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+            return httpd_resp_send(req, ok ? buf : "{\"state\":\"idle\"}", HTTPD_RESP_USE_STRLEN);
+        },
+        .user_ctx                 = this,
+        .is_websocket             = false,
+        .handle_ws_control_frames = false,
+        .supported_subprotocol    = nullptr,
+    };
+
+    const httpd_uri_t uriOtaHost = {
+        .uri    = "/api/ota/host",
+        .method = HTTP_POST,
+        .handler = [](httpd_req_t* req) -> esp_err_t {
+            auto* self = static_cast<WebManager*>(req->user_ctx);
+            char errBuf[128]{};
+            const bool ok = self->ota_->flashHostFromHttp(req, errBuf, sizeof(errBuf));
+            const OtaStatusSnapshot snap = self->ota_->status();
+
+            cJSON* root = cJSON_CreateObject();
+            cJSON_AddBoolToObject(root, "ok", ok);
+            cJSON_AddStringToObject(root, "message", ok ? snap.message : errBuf);
+            cJSON_AddBoolToObject(root, "reboot", snap.rebootPending);
+            cJSON* stObj = buildOtaStatusJsonObj(snap);
+            if (stObj != nullptr) cJSON_AddItemToObject(root, "ota", stObj);
+            char respBuf[640];
+            const bool printed = cJSON_PrintPreallocated(root, respBuf, sizeof(respBuf), false);
+            cJSON_Delete(root);
+
+            httpd_resp_set_type(req, "application/json");
+            httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+            if (!ok) {
+                httpd_resp_set_status(req, "400 Bad Request");
+                httpd_resp_set_hdr(req, "Connection", "close");
+            }
+            self->scheduleStateBroadcast();
+            const esp_err_t sendRc = httpd_resp_send(
+                req,
+                printed ? respBuf : (ok ? "{\"ok\":true}" : "{\"ok\":false}"),
+                HTTPD_RESP_USE_STRLEN);
+            if (!ok) {
+                // Close socket immediately so httpd does not spin draining unread MBs of rejected POST body
+                httpd_sess_trigger_close(req->handle, httpd_req_to_sockfd(req));
+            }
+            return sendRc;
+        },
+        .user_ctx                 = this,
+        .is_websocket             = false,
+        .handle_ws_control_frames = false,
+        .supported_subprotocol    = nullptr,
+    };
+
+    const httpd_uri_t uriOtaBt = {
+        .uri    = "/api/ota/bt",
+        .method = HTTP_POST,
+        .handler = [](httpd_req_t* req) -> esp_err_t {
+            auto* self = static_cast<WebManager*>(req->user_ctx);
+            char errBuf[128]{};
+            const bool ok = self->ota_->flashBtFromHttp(req, errBuf, sizeof(errBuf));
+            const OtaStatusSnapshot snap = self->ota_->status();
+
+            cJSON* root = cJSON_CreateObject();
+            cJSON_AddBoolToObject(root, "ok", ok);
+            cJSON_AddStringToObject(root, "message", ok ? snap.message : errBuf);
+            cJSON_AddBoolToObject(root, "reboot", false);
+            cJSON* stObj = buildOtaStatusJsonObj(snap);
+            if (stObj != nullptr) cJSON_AddItemToObject(root, "ota", stObj);
+            char respBuf[640];
+            const bool printed = cJSON_PrintPreallocated(root, respBuf, sizeof(respBuf), false);
+            cJSON_Delete(root);
+
+            httpd_resp_set_type(req, "application/json");
+            httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+            if (!ok) {
+                httpd_resp_set_status(req, "400 Bad Request");
+                httpd_resp_set_hdr(req, "Connection", "close");
+            }
+            self->scheduleStateBroadcast();
+            const esp_err_t sendRc = httpd_resp_send(
+                req,
+                printed ? respBuf : (ok ? "{\"ok\":true}" : "{\"ok\":false}"),
+                HTTPD_RESP_USE_STRLEN);
+            if (!ok) {
+                httpd_sess_trigger_close(req->handle, httpd_req_to_sockfd(req));
+            }
+            return sendRc;
+        },
+        .user_ctx                 = this,
+        .is_websocket             = false,
+        .handle_ws_control_frames = false,
+        .supported_subprotocol    = nullptr,
+    };
+
     httpd_register_uri_handler(g_httpd, &uriRoot);
     httpd_register_uri_handler(g_httpd, &uriWifiPage);
     httpd_register_uri_handler(g_httpd, &uriWifiScan);
     httpd_register_uri_handler(g_httpd, &uriWifiSave);
+    httpd_register_uri_handler(g_httpd, &uriOtaStatus);
+    httpd_register_uri_handler(g_httpd, &uriOtaHost);
+    httpd_register_uri_handler(g_httpd, &uriOtaBt);
     httpd_register_uri_handler(g_httpd, &uriWs);
     httpd_register_err_handler(g_httpd, HTTPD_404_NOT_FOUND, handleHttpNotFound);
 
@@ -1048,8 +1204,10 @@ void WebManager::updateWifiFsm(uint32_t nowMs) {
 
 void WebManager::maybeBroadcastState() {
     if (g_httpd == nullptr) return;
+    if (ota_ != nullptr && ota_->isBusy()) return;
 
-    const uint16_t rev = settings_->stateRev();
+    const uint16_t rev     = settings_->stateRev();
+    const uint32_t otaSeq  = (ota_ != nullptr) ? ota_->statusSeq() : 0u;
     const BoardStatus hwSt = hw_->status();
     const uint8_t metaKey = static_cast<uint8_t>(
         (audio_->isUsbMounted() ? 1u : 0u) |
@@ -1060,22 +1218,24 @@ void WebManager::maybeBroadcastState() {
 
     const bool revChanged  = (rev != lastBroadcastRev_);
     const bool metaChanged = (metaKey != lastMetaKey_);
+    const bool otaChanged  = (otaSeq != lastOtaSeq_);
     const bool forced      = forceStatePush_.load(std::memory_order_acquire);
 
-    if (!revChanged && !metaChanged && !forced) {
+    if (!revChanged && !metaChanged && !otaChanged && !forced) {
         return;
     }
 
     // Throttle continuous JSON state broadcasts during rapid WebUI slider drags (~6.7 Hz max)
     // so cJSON serialization + Wi-Fi TX never spike Core 0 CPU.
     const uint32_t nowMs = millis();
-    if (!forced && elapsedSince(nowMs, lastStateBroadcastMs_) < 150u) {
+    if (!forced && !otaChanged && elapsedSince(nowMs, lastStateBroadcastMs_) < 150u) {
         return;
     }
 
     if (countActiveWsClients(g_httpd) == 0u) {
         lastBroadcastRev_     = rev;
         lastMetaKey_          = metaKey;
+        lastOtaSeq_           = otaSeq;
         lastStateBroadcastMs_ = nowMs;
         forceStatePush_.store(false, std::memory_order_release);
         return;
@@ -1095,6 +1255,7 @@ void WebManager::maybeBroadcastState() {
     if (httpd_queue_work(g_httpd, wsBroadcastStateWork, nullptr) == ESP_OK) {
         lastBroadcastRev_     = rev;
         lastMetaKey_          = metaKey;
+        lastOtaSeq_           = otaSeq;
         lastStateBroadcastMs_ = nowMs;
         forceStatePush_.store(false, std::memory_order_release);
     } else {
@@ -1104,6 +1265,9 @@ void WebManager::maybeBroadcastState() {
 
 void WebManager::broadcastTelemetry() {
     if (g_httpd == nullptr || countActiveWsClients(g_httpd) == 0u) {
+        return;
+    }
+    if (ota_ != nullptr && ota_->isBusy()) {
         return;
     }
     if (g_wsTelemPending.exchange(true, std::memory_order_acq_rel)) {
@@ -1154,11 +1318,34 @@ void WebManager::taskLoop() {
     WiFi.setAutoReconnect(false);
     WiFi.setSleep(false);
 
+    // Probe ESP32-BT firmware version once at boot (and heal BT name if out of sync with Host NVS)
+    if (ota_ != nullptr && settings_ != nullptr) {
+        const UserSettings bootCfg = settings_->get();
+        ota_->probeAndSyncBtOnBoot(bootCfg.deviceName);
+    }
+
     lastTelemetryMs_   = millis();
     lastMetaRefreshMs_ = lastTelemetryMs_;
 
     for (;;) {
         const uint32_t nowMs = millis();
+
+        if (ota_ != nullptr) {
+            ota_->pollPendingReboot();
+            if (btNameSyncReq_.exchange(false, std::memory_order_acq_rel) &&
+                !ota_->isBusy() &&
+                !ota_->isRebootPending()) {
+                char nameCopy[33]{};
+                if (strMutex_ != nullptr) xSemaphoreTake(strMutex_, portMAX_DELAY);
+                std::strncpy(nameCopy, pendingBtName_, sizeof(nameCopy) - 1u);
+                if (strMutex_ != nullptr) xSemaphoreGive(strMutex_);
+                const bool rebootHost = btNameRebootHost_.load(std::memory_order_acquire);
+                if (nameCopy[0] != '\0') {
+                    ota_->applyDeviceName(nameCopy, rebootHost);
+                    scheduleStateBroadcast();
+                }
+            }
+        }
 
         updateWifiFsm(nowMs);
 

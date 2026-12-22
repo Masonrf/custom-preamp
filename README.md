@@ -15,16 +15,16 @@ Clean PlatformIO workspace for the preamp ESP32-S3 main controller and ESP32 Blu
 ├── AGENTS.md                # AI coding agent guardrails, sandbox notes, and Pi Pico Debugger HIL workflow
 ├── boards/                  # Custom PlatformIO board definitions
 ├── esptool.cfg              # Keeps DTR asserted for esptool uploads over the Pi Pico CDC UART bridge
-├── include/                 # Shared headers (pins_host.h, pins_bt.h, config.h, telemetry.h, stereo_asrc.h)
+├── include/                 # Shared headers (version.h, pins_host.h, pins_bt.h, config.h, telemetry.h, stereo_asrc.h, bt_ota_protocol.h)
 ├── src/
-│   ├── bt/                  # ESP32-BT firmware (A2DP -> ASRC -> I2S follower, heartbeat)
+│   ├── bt/                  # ESP32-BT firmware (A2DP -> ASRC -> I2S follower, heartbeat, UART1 OTA/name service)
 │   │   └── main.cpp
 │   └── host/                # ESP32-Host firmware
 │       ├── main.cpp         # Setup, FreeRTOS task creation & core pinning
 │       ├── audio/           # I2S, USB RXTX, SPDIF, ASRC, InputMixer, TPT SVF EQ, Volume, Meters, FFT, Debug CLI/QA/Generators
-│       ├── hw/              # Amp control/sequencing, jack detect, codec error, encoder, NVS
+│       ├── hw/              # Amp control/sequencing, jack detect, codec error, encoder, NVS, dual-chip OTA manager
 │       ├── ui/              # TFT_eSPI screens, menu system, bb_captouch input handling
-│       └── web/             # esp_http_server (HTTP + WS), Wi-Fi/AP manager, PROGMEM HTML/CSS/JS assets
+│       └── web/             # esp_http_server (HTTP + WS + OTA), Wi-Fi/AP manager, PROGMEM HTML/CSS/JS assets
 ├── test/                    # PlatformIO Unity hardware unit tests (test_parametric_eq, test_dsp_core, test_hardware_peripherals)
 ├── tools/
 │   ├── display_ui_preview.html  # Standalone interactive 320x240 display UI & rotary encoder simulator
@@ -80,13 +80,16 @@ This is the ESP32 responsible for the bluetooth classic audio connection.
 ### List of Functionality
 
 * Receive stereo audio over bluetooth and transmit it over I2S to the host ESP32
-  * Default Bluetooth A2DP sink device name: `mason-preamp`
+  * Default Bluetooth A2DP sink device name: `mason-preamp`, updated from ESP32-Host over the inter-chip serial bus whenever the Amplifier Name changes
   * Uses the `A2DPStream` class from audio tools
   * Convert the bluetooth audio to 96kHz/32 bit and handle clock drift relative to the host I2S leader clock using the shared lock-free Cubic Hermite `StereoAsrc` (`include/stereo_asrc.h`)
     * Includes format conversion to 32-bit
   * Send the converted audio over I2S to the host ESP32 using audio tools `I2SStream`
     * The host ESP32 is the I2S leader
-* Blink the heartbeat LED in a double-pulse heartbeat pattern (~1 s cycle)
+* Blink the heartbeat LED in a double-pulse heartbeat pattern (~1 s cycle), or fast blink in Firmware Update Mode
+* Dual-chip OTA & maintenance service mode
+  * Monitors the Host OTA trigger line and reboots into early-boot Firmware Update Mode before Bluedroid/A2DP or I2S initialize
+  * Re-muxes the remaining BT I2S pins to `UART1` to receive OTA firmware images with CRC32, target tag, and SHA-256 verification or apply Bluetooth name updates, then reboots back to normal A2DP mode
 
 ### Core Assignment
 * **Core 0:** Bluetooth Classic controller / Bluedroid stack (`A2DPStream`) and heartbeat LED task (double-pulse heartbeat).
@@ -275,7 +278,10 @@ This is the main ESP32 responsible for the system.
       * `GET /api/wifi/scan` — scans nearby 2.4 GHz Wi-Fi networks and returns a deduplicated JSON list serialized with `cJSON`
       * `GET /ws` — bidirectional WebSocket endpoint with `.is_websocket = true`
         * Handles live telemetry, real-time control commands, and hardware-to-browser state sync
-      * `POST /api/wifi` — saves Wi-Fi credentials (and optional device name) to NVS and reconnects
+      * `POST /api/wifi` — saves Wi-Fi credentials and optional device name to NVS and reconnects
+      * `GET /api/ota/status` — returns live dual-chip firmware update status JSON
+      * `POST /api/ota/host` — streams an `ESP32-Host` `.bin` firmware image into the inactive OTA slot with header, variant, target tag, and SHA-256 verification, holding the amplifier in standby and pausing Core 1 audio before rebooting
+      * `POST /api/ota/bt` — streams an `ESP32-BT` `.bin` firmware image over the re-muxed BT I2S `UART1` bus with header, CRC32, target tag, and SHA-256 verification before committing and rebooting `ESP32-BT`
     * WebSocket telemetry and control protocol
       * Live telemetry from server to browser at ~10 Hz
         * Acceptable update range: 5–15 Hz
@@ -291,9 +297,9 @@ This is the main ESP32 responsible for the system.
     * Vertical per-input volume faders, panning sliders, mute toggles, and vertical L/R peak-hold meters for all 4 inputs
     * FFT display with selection controls
     * Parametric EQ controls (`Reset Band` and `Reset All`) and curve display with an option to overlay the FFT onto the curve display
-    * Indicators and buttons for all signals in the Control/Status section, plus `Reset All Settings`
+    * Indicators and buttons for all signals in the Control/Status section, plus `Reset All Settings`, **Amplifier Name** editor updating Web UI, LCD, mDNS, USB Audio, and Bluetooth names, **Firmware Update** upload controls for both `ESP32-Host` and `ESP32-BT`, and live **Firmware Update Status** with progress bar
     * Configurable `Audio → Amp On` delay and `No Audio → Amp Off` delay controls
-    * System monitor with 60 s rolling `CPU0`/`CPU1` and `SRAM`/`PSRAM` sparklines, plus an Amplifier Name editor
+    * System monitor with 60 s rolling `CPU0`/`CPU1` and `SRAM`/`PSRAM` sparklines
   * WiFi Behavior
     * Default device name: `mason-preamp`
       * Used for fallback AP SSID and mDNS/network hostname `mason-preamp.local`
@@ -306,7 +312,7 @@ This is the main ESP32 responsible for the system.
 
 User settings are stored in ESP32 NVS (`Preferences`) from **Core 0** with write debouncing (save 1–2 seconds after the last knob/slider change to limit flash wear):
 
-* **Network & Identity:** Saved Wi-Fi SSID and password, device name/hostname (default `mason-preamp`).
+* **Network & Identity:** Saved Wi-Fi SSID and password, device name/hostname (default `mason-preamp`; also applied to USB Audio product name and synced to `ESP32-BT` Bluetooth A2DP name).
 * **Output Controls:** Master volume (always boot at the saved level), master mute state, stereo pan/balance.
 * **Input Mixer:** Per-input volume, pan, and mute state for Bluetooth, Analog, USB, and SPDIF.
 * **Parametric EQ:** Global EQ bypass flag, plus per-band enabled/bypass, filter type, frequency, gain, and Q for all 10 bands.

@@ -9,6 +9,7 @@
 
 class AudioEngine;
 class BoardHw;
+class OtaManager;
 class SettingsStore;
 class UiManager;
 
@@ -24,7 +25,10 @@ public:
     WebManager();
 
     // Stores subsystem references (does not start Wi-Fi on calling core; Wi-Fi starts on Core 0).
-    bool begin(BoardHw& hw, AudioEngine& audio, SettingsStore& settings, UiManager& ui);
+    bool begin(BoardHw& hw, AudioEngine& audio, SettingsStore& settings, UiManager& ui, OtaManager& ota);
+
+    // Queues a whole-device name sync (BT pseudo-OTA + optional Host reboot for USB re-enumeration) on web_core0.
+    void requestDeviceNameApply(const char* name, bool rebootHostForUsb = true);
 
     // Launches the Core 0 Wi-Fi / Captive DNS / 10 Hz WebSocket telemetry task.
     bool startTask();
@@ -74,6 +78,7 @@ private:
     AudioEngine*              audio_    = nullptr;
     SettingsStore*            settings_ = nullptr;
     UiManager*                ui_       = nullptr;
+    OtaManager*               ota_      = nullptr;
 
     mutable StaticSemaphore_t strMutexBuf_{};
     mutable SemaphoreHandle_t strMutex_ = nullptr;
@@ -88,10 +93,14 @@ private:
     uint32_t                  lastStateBroadcastMs_ = 0;
     uint16_t                  lastBroadcastRev_   = 0;
     uint8_t                   lastMetaKey_        = 0;
+    uint32_t                  lastOtaSeq_         = 0;
 
     std::atomic<bool>         forceStatePush_{false};
     std::atomic<bool>         wifiReconnectReq_{false};
     std::atomic<uint32_t>     wifiReconnectAtMs_{0};
+    std::atomic<bool>         btNameSyncReq_{false};
+    std::atomic<bool>         btNameRebootHost_{true};
+    char                      pendingBtName_[33]  = "";
 
     int                       dnsSock_            = -1;
 };

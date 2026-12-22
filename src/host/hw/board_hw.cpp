@@ -126,7 +126,7 @@ void BoardHw::completeStartupSequence() {
 
 void BoardHw::triggerManualAmpReset() {
     lock();
-    if (ampState_ == AmpState::InBootReset) {
+    if (ampState_ == AmpState::InBootReset || otaAmpHold_) {
         unlock();
         return;
     }
@@ -138,6 +138,17 @@ void BoardHw::triggerManualAmpReset() {
     manualResetSeq_.fetch_add(1u, std::memory_order_release);
     unlock();
     Serial.println("[AMP] Manual RESETn pulse triggered (250 ms LOW -> AMP ON)");
+}
+
+void BoardHw::setOtaAmpHold(bool hold) {
+    lock();
+    otaAmpHold_ = hold;
+    if (hold) {
+        enterStandbyReset(millis(), "OTA flash safety hold");
+    } else if (ampState_ == AmpState::StandbyReset && ampOffDelaySec_ == 0u) {
+        releaseAmpToNormal(millis(), "OTA hold released (standby=Never)");
+    }
+    unlock();
 }
 
 void BoardHw::setAudioDetected(bool detected, uint8_t sourceMask) {
@@ -165,7 +176,7 @@ void BoardHw::setAmpOffDelaySec(uint16_t sec) {
     ampOffDelaySec_ = clamped;
 
     const uint32_t nowMs = millis();
-    if (ampState_ == AmpState::StandbyReset && ampOffDelaySec_ == 0u) {
+    if (!otaAmpHold_ && ampState_ == AmpState::StandbyReset && ampOffDelaySec_ == 0u) {
         releaseAmpToNormal(nowMs, "standby disabled (Never)");
     } else if (ampState_ == AmpState::Normal && ampOffDelaySec_ > 0u) {
         // Restart silence countdown cleanly when user adjusts the timeout
@@ -245,7 +256,7 @@ void BoardHw::pollStatusPins() {
 }
 
 void BoardHw::updateAmpFsm(uint32_t nowMs) {
-    if (ampState_ == AmpState::InBootReset) {
+    if (ampState_ == AmpState::InBootReset || otaAmpHold_) {
         return;
     }
 
